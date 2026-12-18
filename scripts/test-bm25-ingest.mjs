@@ -25,27 +25,57 @@ const mk = (texts) => ({
 
 const q = (sql, ...args) => {
   const d = new DatabaseSync(process.env.KB_ROOT + '/kb.sqlite', { readOnly: true });
-  const r = d.prepare(sql).all(...args).map((row) => Object.values(row));
+  const r = d
+    .prepare(sql)
+    .all(...args)
+    .map((row) => Object.values(row));
   d.close();
   return r;
 };
 
 // doc A: 2 chunks with known words
-ingestChunks({ slug: 'doctest-a', source: 'a.pdf', pages: 2, ...mk(['the quick brown fox jumps', 'lazy dog sleeps']) });
+ingestChunks({
+  slug: 'doctest-a',
+  source: 'a.pdf',
+  pages: 2,
+  ...mk(['the quick brown fox jumps', 'lazy dog sleeps']),
+});
 // doc B: 1 chunk
 ingestChunks({ slug: 'doctest-b', source: 'b.pdf', pages: 1, ...mk(['quick fox again']) });
 
 console.log('meta after 2 docs:', JSON.stringify(q('SELECT * FROM bm25_meta')));
 console.log('postings:', JSON.stringify(q('SELECT term, id, tf FROM bm25_postings ORDER BY term')));
-console.log('n =', q('SELECT count(*) c FROM chunks')[0][0], 'postings rows =', q('SELECT count(*) c FROM bm25_postings')[0][0], 'doclen rows =', q('SELECT count(*) c FROM bm25_doclen')[0][0]);
+console.log(
+  'n =',
+  q('SELECT count(*) c FROM chunks')[0][0],
+  'postings rows =',
+  q('SELECT count(*) c FROM bm25_postings')[0][0],
+  'doclen rows =',
+  q('SELECT count(*) c FROM bm25_doclen')[0][0],
+);
 
 // re-ingest doc A with different text (old chunk ids change → replace path)
-ingestChunks({ slug: 'doctest-a', source: 'a.pdf', pages: 2, ...mk(['completely different words here']) });
+ingestChunks({
+  slug: 'doctest-a',
+  source: 'a.pdf',
+  pages: 2,
+  ...mk(['completely different words here']),
+});
 
 console.log('meta after re-ingest A:', JSON.stringify(q('SELECT * FROM bm25_meta')));
 console.log('postings:', JSON.stringify(q('SELECT term, id, tf FROM bm25_postings ORDER BY term')));
-console.log('n =', q('SELECT count(*) c FROM chunks')[0][0], 'postings rows =', q('SELECT count(*) c FROM bm25_postings')[0][0]);
-const orphaned = q('SELECT p.term FROM bm25_postings p LEFT JOIN chunks c ON c.chunk_id = p.id WHERE c.chunk_id IS NULL');
+console.log(
+  'n =',
+  q('SELECT count(*) c FROM chunks')[0][0],
+  'postings rows =',
+  q('SELECT count(*) c FROM bm25_postings')[0][0],
+);
+const orphaned = q(
+  'SELECT p.term FROM bm25_postings p LEFT JOIN chunks c ON c.chunk_id = p.id WHERE c.chunk_id IS NULL',
+);
 console.log('orphaned postings (should be []):', JSON.stringify(orphaned));
-console.log('docs:', listDocuments().map((x) => x.slug));
+console.log(
+  'docs:',
+  listDocuments().map((x) => x.slug),
+);
 process.exit(0);

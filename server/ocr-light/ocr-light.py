@@ -20,6 +20,7 @@ import pymupdf
 import pytesseract
 from PIL import Image
 from fastapi import FastAPI, File, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI()
 
@@ -63,7 +64,7 @@ async def file_parse(files: list[UploadFile] = File(...)):
         data = await f.read()
         name = f.filename or "doc"
         stem = name.rsplit(".", 1)[0] if "." in name else name
-        out[stem] = {"md_content": rasterize_ocr(data)}
+        out[stem] = {"md_content": await run_in_threadpool(rasterize_ocr, data)}
     return {"results": out}
 
 

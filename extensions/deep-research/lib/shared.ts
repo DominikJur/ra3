@@ -12,6 +12,11 @@ export function s2Headers(): Record<string, string> {
   return S2_API_KEY ? { 'x-api-key': S2_API_KEY } : {};
 }
 
+function withTimeout(signal: AbortSignal | undefined, ms: number): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 export async function fetchJson(
   url: string,
   headers: Record<string, string> = {},
@@ -23,7 +28,7 @@ export async function fetchJson(
     try {
       const res = await fetch(url, {
         headers: { 'user-agent': UA, ...headers },
-        signal,
+        signal: withTimeout(signal, 30_000),
         redirect: 'follow',
       });
       if (res.status === 429) {
@@ -34,15 +39,23 @@ export async function fetchJson(
       return await res.json();
     } catch (e) {
       lastErr = e;
-      if ((e as any)?.name === 'AbortError') throw e;
+      if (signal?.aborted) throw e;
       await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
     }
   }
   throw lastErr;
 }
 
-export async function fetchBuffer(url: string, signal?: AbortSignal): Promise<Buffer> {
-  const res = await fetch(url, { headers: { 'user-agent': UA }, signal, redirect: 'follow' });
+export async function fetchBuffer(
+  url: string,
+  signal?: AbortSignal,
+  timeoutMs = 120_000,
+): Promise<Buffer> {
+  const res = await fetch(url, {
+    headers: { 'user-agent': UA },
+    signal: withTimeout(signal, timeoutMs),
+    redirect: 'follow',
+  });
   if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
   const ab = await res.arrayBuffer();
   return Buffer.from(ab);
@@ -153,32 +166,6 @@ export function crossrefRefPaper(r: Json): Json {
   };
 }
 
-export async function resolvePdfUrl(doi: string): Promise<string | null> {
-  const d = doi.trim().replace(/^https?:\/\/doi\.org\//i, '');
-  if (/^\d{4}\.\d{4,5}(v\d+)?$/i.test(d)) return `https://arxiv.org/pdf/${d}`;
-  try {
-    const u = await fetchJson(
-      `https://api.unpaywall.org/v2/${encodeURIComponent(d)}?email=${encodeURIComponent(UNPAYWALL_EMAIL)}`,
-    );
-    const pdf = u.best_oa_location?.url_for_pdf || u.best_oa_location?.url;
-    if (pdf) return pdf;
-  } catch {
-    /* continue */
-  }
-  try {
-    const s = await s2FetchJson(
-      `https://api.semanticscholar.org/graph/v1/paper/DOI:${encodeURIComponent(d)}?fields=openAccessPdf,externalIds,title`,
-      undefined,
-      1,
-    );
-    if (s.openAccessPdf?.url) return s.openAccessPdf.url;
-    if (s.externalIds?.ArXiv) return `https://arxiv.org/pdf/${s.externalIds.ArXiv}`;
-  } catch {
-    /* continue */
-  }
-  return null;
-}
-
 function looksLikePdf(buf: Buffer): boolean {
   return buf.length >= 1024 && buf.subarray(0, 5).toString('latin1') === '%PDF-';
 }
@@ -211,7 +198,7 @@ export async function fetchPdfByDoi(doi: string, signal?: AbortSignal): Promise<
   try {
     const s = await s2FetchJson(
       `https://api.semanticscholar.org/graph/v1/paper/DOI:${encodeURIComponent(d)}?fields=openAccessPdf,externalIds`,
-      undefined,
+      signal,
       1,
     );
     if (s?.openAccessPdf?.url) candidates.push(s.openAccessPdf.url);

@@ -28,6 +28,7 @@ import {
   embedTexts,
   ingestChunks,
   searchDocuments,
+  getDocument,
   listDocuments,
   exportKb,
   importKb,
@@ -44,6 +45,7 @@ import {
   heartbeatJob,
   requeueStaleJobs,
   hasDueJobs,
+  nextQueueWaitMs,
   listActiveJobs,
   listRecentJobs,
   migrateLegacyQueueFile,
@@ -89,24 +91,33 @@ function parsePages(spec: string | undefined, pageCount: number): number[] {
   return [...out].filter((n) => n >= 1 && n <= pageCount).sort((a, b) => a - b);
 }
 
+function deriveSlug(source: string, name?: string): string {
+  if (name) return slugify(name) || 'document';
+  const s = source.trim();
+  if (/^https?:\/\//i.test(s)) {
+    return slugify((s.split('/').pop() || 'document').replace(/\.pdf$/i, '')) || 'document';
+  }
+  if (/^\d{4}\.\d{4,5}(v\d+)?$/i.test(s) || toDoi(s)) {
+    return slugify(s) || 'document';
+  }
+  const p = path.resolve(s);
+  return slugify(path.basename(p).replace(/\.pdf$/i, '')) || 'document';
+}
+
 async function resolveSource(
   source: string,
 ): Promise<{ buf: Buffer; slug: string; label: string }> {
   const s = source.trim();
   let buf: Buffer;
-  let slug: string;
   if (/^https?:\/\//i.test(s)) {
     buf = await fetchBuffer(s);
-    slug = slugify((s.split('/').pop() || 'document').replace(/\.pdf$/i, ''));
   } else if (/^\d{4}\.\d{4,5}(v\d+)?$/i.test(s) || toDoi(s)) {
     buf = await fetchPdfByDoi(s);
-    slug = slugify(s);
   } else {
     const p = path.resolve(s);
     buf = await fs.readFile(p);
-    slug = slugify(path.basename(p).replace(/\.pdf$/i, ''));
   }
-  return { buf, slug: slug || 'document', label: s };
+  return { buf, slug: deriveSlug(s), label: s };
 }
 
 // Health probe returns the OCR server's name (for per-doc provenance): the /health
@@ -126,10 +137,27 @@ async function ocrServerName(baseUrl: string): Promise<string> {
 }
 
 async function indexDoc(params: any, progress: (msg: string) => void): Promise<any> {
-  progress(`Resolving source: ${params.source}`);
   const src = String(params.source).trim();
-  const { buf, slug: derivedSlug } = await resolveSource(src);
-  const slug = (params.name ? slugify(params.name) : derivedSlug) || 'document';
+  const slug = deriveSlug(src, params.name ? String(params.name) : undefined);
+
+  if (!params.reindex) {
+    const existing = getDocument(slug);
+    if (existing) {
+      progress(
+        `Already indexed (${existing.chunks} chunks) — skipping (pass reindex: true to replace)`,
+      );
+      return {
+        slug: existing.slug,
+        source: existing.source,
+        status: 'skipped',
+        chunks: existing.chunks,
+        dir: docDir(slug),
+      };
+    }
+  }
+
+  progress(`Resolving source: ${params.source}`);
+  const { buf } = await resolveSource(src);
 
   // save the PDF so pdf_extract / render can reuse it later
   const dir = docDir(slug);
@@ -166,9 +194,16 @@ async function indexDoc(params: any, progress: (msg: string) => void): Promise<a
   }
 
   if (!sections) {
-    progress('Extracting text + chunking...');
-    ({ sections, pageCount } = await extractPdf(new Uint8Array(buf)));
-    const wantOcr = mode === 'always' || (mode === 'auto' && isScannedPdf(sections, pageCount));
+    let wantOcr = false;
+    if (ocrUrl && mode === 'always') {
+      // Skip local pdfjs pass when OCR_MODE=always: avoids wasted work and prevents
+      // malformed PDF text layers from aborting a job before Marker OCR runs.
+      wantOcr = true;
+    } else {
+      progress('Extracting text + chunking...');
+      ({ sections, pageCount } = await extractPdf(new Uint8Array(buf)));
+      wantOcr = mode === 'auto' && isScannedPdf(sections, pageCount);
+    }
     if (ocrUrl && wantOcr) {
       progress(
         mode === 'always'
@@ -199,13 +234,21 @@ async function indexDoc(params: any, progress: (msg: string) => void): Promise<a
       }
     }
   }
-  const chunks = chunkSections(sections, 2000);
+  const chunks = chunkSections(sections ?? [], 2000);
 
   progress(`Embedding ${chunks.length} chunks...`);
   const { dense, sparse } = await embedTexts(chunks.map((c) => c.text));
 
   progress(`Ingesting ${chunks.length} chunks...`);
-  const n = ingestChunks({ slug, source: src, pages: pageCount, chunks, dense, sparse, ocr: ocrLabel });
+  const n = ingestChunks({
+    slug,
+    source: src,
+    pages: pageCount,
+    chunks,
+    dense,
+    sparse,
+    ocr: ocrLabel,
+  });
 
   // Success: drop the OCR checkpoint (a later re-index should produce fresh OCR).
   try {
@@ -266,7 +309,6 @@ async function serversUp(): Promise<{ embed: boolean; ocr: boolean }> {
 
 let pumping = false;
 
-
 // Legacy single-owner queue state (replaced by lib/queue.ts): no in-memory copy,
 // no lock file — the SQLite queue is the shared source of truth across sessions.
 
@@ -276,20 +318,17 @@ function initQueue(): void {
   requeueStaleJobs();
 }
 
-
-
 async function pumpQueue(): Promise<void> {
   if (pumping) return;
   pumping = true;
   try {
     for (;;) {
       try {
-        await pumpOnce();
-      } catch (e) {
+        const keepGoing = await pumpOnce();
+        if (!keepGoing) break;
+      } catch {
         // never let a transient queue/DB/network error kill the pump silently:
-        // log it, wait, keep going
-        // Suppressed: pump retries automatically; a transient error isn't actionable.
-        // Permanent failures surface via document_status or the final job notification.
+        // wait and keep going while work exists
         await sleep(10_000);
       }
     }
@@ -298,12 +337,14 @@ async function pumpQueue(): Promise<void> {
   }
 }
 
-async function pumpOnce(): Promise<void> {
+async function pumpOnce(): Promise<boolean> {
   // crashed-session lease expiry: requeue jobs whose heartbeat went stale
   requeueStaleJobs();
   if (!hasDueJobs()) {
-    await sleep(5_000);
-    return;
+    const waitMs = nextQueueWaitMs();
+    if (waitMs === null) return false; // queue drained: stop idling
+    await sleep(Math.min(Math.max(waitMs, 1_000), 30_000));
+    return true;
   }
 
   // Health gate BEFORE claiming: never run a job while the servers are
@@ -311,20 +352,23 @@ async function pumpOnce(): Promise<void> {
   const up = await serversUp();
   if (!up.embed || !up.ocr) {
     await sleep(20_000);
-    return;
+    return true;
   }
 
   // Transactional claim: exactly one session wins, even with several pi
   // processes pumping concurrently.
   const job = claimNextJob();
   if (!job) {
-    await sleep(5_000);
-    return;
+    const waitMs = nextQueueWaitMs();
+    if (waitMs === null) return false;
+    await sleep(Math.min(Math.max(waitMs, 1_000), 10_000));
+    return true;
   }
 
+  const owner = process.pid;
   const heartbeatTimer = setInterval(() => {
     try {
-      heartbeatJob(job.id);
+      heartbeatJob(job.id, owner);
     } catch {
       /* ignore */
     }
@@ -333,14 +377,21 @@ async function pumpOnce(): Promise<void> {
     const result = await indexDoc(
       { source: job.source, name: job.name, reindex: job.reindex },
       (msg) => {
-        updateJob(job.id, { progress: msg });
+        updateJob(job.id, { progress: msg }, owner);
       },
     );
-    updateJob(job.id, {
-      status: 'done',
-      chunks: result.chunks,
-      progress: `indexed ${result.chunks} chunks`,
-    });
+    updateJob(
+      job.id,
+      {
+        status: 'done',
+        chunks: result.chunks,
+        progress:
+          result.status === 'skipped'
+            ? `already indexed (${result.chunks} chunks, skipped)`
+            : `indexed ${result.chunks} chunks`,
+      },
+      owner,
+    );
   } catch (e) {
     const msg = (e as Error).message;
     if (isRetryableError(msg) && job.attempts < MAX_ATTEMPTS) {
@@ -348,19 +399,24 @@ async function pumpOnce(): Promise<void> {
       // The OCR checkpoint (docs/<slug>/ocr-sections.json) makes the retry
       // resume after OCR instead of re-running it.
       const attempts = job.attempts + 1;
-      updateJob(job.id, {
-        status: 'queued',
-        attempts,
-        nextAttemptAt: Date.now() + backoffMs(attempts),
-        progress: `server dropped mid-job (${msg}) — retrying in ${Math.round(backoffMs(attempts) / 1000)}s (attempt ${attempts})`,
-        error: msg,
-      });
+      updateJob(
+        job.id,
+        {
+          status: 'queued',
+          attempts,
+          nextAttemptAt: Date.now() + backoffMs(attempts),
+          progress: `server dropped mid-job (${msg}) — retrying in ${Math.round(backoffMs(attempts) / 1000)}s (attempt ${attempts})`,
+          error: msg,
+        },
+        owner,
+      );
     } else {
-      updateJob(job.id, { status: 'error', error: msg, progress: 'failed' });
+      updateJob(job.id, { status: 'error', error: msg, progress: 'failed' }, owner);
     }
   } finally {
     clearInterval(heartbeatTimer);
   }
+  return true;
 }
 
 function enqueueIndexJob(params: any): QueueJob {
@@ -382,7 +438,7 @@ export default function (pi: ExtensionAPI) {
   pi.on('session_start', async (_event, _ctx) => {
     try {
       initQueue();
-      if (hasDueJobs()) void pumpQueue();
+      if (nextQueueWaitMs() !== null) void pumpQueue();
     } catch {
       // startup error: keep the session usable, queue will retry on next tool call
     }
@@ -401,9 +457,7 @@ export default function (pi: ExtensionAPI) {
       // pi's stock role line may reword across pi upgrades; match a forgiving pattern and
       // fall back to prepending so the re-frame always applies.
       const m = event.systemPrompt.match(/^You are an? (?:expert )?(?:coding )?assistant[^\n]*/i);
-      const sys = m
-        ? event.systemPrompt.replace(m[0], role)
-        : `${role}\n\n${event.systemPrompt}`;
+      const sys = m ? event.systemPrompt.replace(m[0], role) : `${role}\n\n${event.systemPrompt}`;
       return { systemPrompt: sys };
     } catch {
       // worst case: leave pi's prompt untouched — never throw from a hook
@@ -553,7 +607,10 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id: string, params: any, _signal?: AbortSignal) {
       try {
-        const doi = params.doi.trim().replace(/^https?:\/\/doi\.org\//i, '');
+        const doi = params.doi
+          .trim()
+          .replace(/^DOI:\s*/i, '')
+          .replace(/^https?:\/\/doi\.org\//i, '');
         const data = await fetchJson(
           `https://api.unpaywall.org/v2/${encodeURIComponent(doi)}?email=${encodeURIComponent(UNPAYWALL_EMAIL)}`,
           {},
@@ -710,6 +767,24 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_id: string, params: any, _signal?: AbortSignal, _onUpdate?: any, _ctx?: any) {
       try {
+        const src = String(params.source).trim();
+        const slug = deriveSlug(src, params.name ? String(params.name) : undefined);
+        if (!params.reindex) {
+          const existing = getDocument(slug);
+          if (existing) {
+            const result = {
+              status: 'already_indexed',
+              slug: existing.slug,
+              pages: existing.pages,
+              chunks: existing.chunks,
+              note: 'Document is already in the knowledge base. Pass reindex: true to replace it.',
+            };
+            return {
+              content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+              details: result,
+            };
+          }
+        }
         const job = enqueueIndexJob(params);
         const result = {
           status: 'queued',
@@ -800,7 +875,9 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({}),
     async execute(_id: string, _params: any, _signal?: AbortSignal, _onUpdate?: any, _ctx?: any) {
       try {
-        const docs = await listDocuments();
+        requeueStaleJobs();
+        if (nextQueueWaitMs() !== null) void pumpQueue();
+        const docs = listDocuments();
         const queue = listActiveJobs().map((j) => ({
           job_id: j.id,
           label: j.label,
@@ -932,7 +1009,7 @@ export default function (pi: ExtensionAPI) {
     label: 'Submit Remote Batch',
     renderCall: renderToolCall,
     description:
-      "Fire-and-forget: upload one or more PDFs to your OCR server as a single async job and return immediately. The server keeps OCRing in the background even if this PC is turned off (results persist on the server). Run document_pull later (from anywhere with the KB) to fetch the finished markdown, chunk, embed and ingest it into the knowledge base.",
+      'Fire-and-forget: upload one or more PDFs to your OCR server as a single async job and return immediately. The server keeps OCRing in the background even if this PC is turned off (results persist on the server). Run document_pull later (from anywhere with the KB) to fetch the finished markdown, chunk, embed and ingest it into the knowledge base.',
     promptSnippet: 'Submit PDFs to the OCR server for background OCR (works while PC is off)',
     promptGuidelines: [
       'Use when indexing many/big PDFs and you want to close the PC: submit now, pull later.',
@@ -942,7 +1019,9 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       sources: Type.Array(Type.String({ description: 'Local PDF file paths to submit.' })),
       name: Type.Optional(
-        Type.String({ description: 'Optional slug prefix for the uploaded files (default: filename stem).' }),
+        Type.String({
+          description: 'Optional slug prefix for the uploaded files (default: filename stem).',
+        }),
       ),
     }),
     async execute(_id: string, params: any) {
@@ -954,7 +1033,10 @@ export default function (pi: ExtensionAPI) {
           files: files.map((f) => ({ name: f.name, slug: f.slug })),
           note: 'the server will OCR these in the background (survives this PC being off). Run document_pull when you are back to ingest the results.',
         };
-        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], details: result };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          details: result,
+        };
       } catch (e) {
         return toolError(`document_submit failed: ${(e as Error).message}`);
       }
@@ -974,13 +1056,18 @@ export default function (pi: ExtensionAPI) {
     ],
     parameters: Type.Object({
       replace: Type.Optional(
-        Type.Boolean({ description: 'Re-index slugs that already exist in the KB (default: skip).' }),
+        Type.Boolean({
+          description: 'Re-index slugs that already exist in the KB (default: skip).',
+        }),
       ),
     }),
     async execute(_id: string, params: any) {
       try {
         const result = await pullFinishedJobs({ replace: params.replace });
-        return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], details: result };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          details: result,
+        };
       } catch (e) {
         return toolError(`document_pull failed: ${(e as Error).message}`);
       }
@@ -1023,7 +1110,8 @@ export default function (pi: ExtensionAPI) {
       // --- Recent jobs ---
       for (const j of recent) {
         const icon = j.status === 'done' ? '✓' : '✗';
-        const detail = j.status === 'done' ? `${j.chunks ?? '?'} chunks` : (j.error ?? 'failed').slice(0, 60);
+        const detail =
+          j.status === 'done' ? `${j.chunks ?? '?'} chunks` : (j.error ?? 'failed').slice(0, 60);
         items.push({
           value: `recent:${j.id}`,
           label: `${icon} ${j.label}`,
@@ -1045,7 +1133,7 @@ export default function (pi: ExtensionAPI) {
         items.push({
           value: 'remote',
           label: `${pendingRemote} remote job(s) awaiting pull`,
-          description: 'run /document_pull to ingest',
+          description: 'use document_pull tool to ingest',
         });
       }
 
@@ -1059,7 +1147,9 @@ export default function (pi: ExtensionAPI) {
       const result = await ctx.ui.custom<string | null>((tui, theme, _kb, done) => {
         const container = new Container();
         container.addChild(new DynamicBorder((s: string) => theme.fg('accent', s)));
-        container.addChild(new Text(theme.fg('accent', theme.bold('  /doc_status — Knowledge Base Browser')), 0, 0));
+        container.addChild(
+          new Text(theme.fg('accent', theme.bold('  /doc_status — Knowledge Base Browser')), 0, 0),
+        );
 
         const selectList = new SelectList(items, Math.min(items.length, 16), {
           selectedPrefix: (t: string) => theme.fg('accent', t),

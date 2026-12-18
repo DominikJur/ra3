@@ -8,7 +8,7 @@
 // session (at-least-once delivery; the OCR checkpoint + reindex-replace make a
 // rare double-run harmless).
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, readFileSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -44,6 +44,7 @@ let db: DatabaseSync | null = null;
 
 export function getQueueDb(): DatabaseSync {
   if (db) return db;
+  mkdirSync(path.dirname(QUEUE_DB_PATH), { recursive: true });
   db = new DatabaseSync(QUEUE_DB_PATH);
   db.exec(SCHEMA);
   return db;
@@ -85,7 +86,12 @@ function rowToJob(r: any): QueueJob {
   };
 }
 
-export function enqueueJob(job: { label: string; name?: string; source: string; reindex: boolean }): QueueJob {
+export function enqueueJob(job: {
+  label: string;
+  name?: string;
+  source: string;
+  reindex: boolean;
+}): QueueJob {
   const d = getQueueDb();
   const now = Date.now();
   const r = d
@@ -94,7 +100,16 @@ export function enqueueJob(job: { label: string; name?: string; source: string; 
        VALUES (?, ?, ?, ?, 'queued', 'queued', 0, 0, ?, ?)`,
     )
     .run(job.label, job.name ?? null, job.source, job.reindex ? 1 : 0, now, now);
-  return { ...job, id: Number(r.lastInsertRowid), status: 'queued', progress: 'queued', attempts: 0, nextAttemptAt: 0, createdAt: now, updatedAt: now };
+  return {
+    ...job,
+    id: Number(r.lastInsertRowid),
+    status: 'queued',
+    progress: 'queued',
+    attempts: 0,
+    nextAttemptAt: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
 }
 
 // Atomic claim: within BEGIN IMMEDIATE no other process can interleave, so the
@@ -105,18 +120,17 @@ export function claimNextJob(): QueueJob | null {
   d.exec('BEGIN IMMEDIATE');
   try {
     const row = d
-      .prepare("SELECT * FROM jobs WHERE status = 'queued' AND next_attempt_at <= ? ORDER BY id LIMIT 1")
+      .prepare(
+        "SELECT * FROM jobs WHERE status = 'queued' AND next_attempt_at <= ? ORDER BY id LIMIT 1",
+      )
       .get(now);
     if (!row) {
       d.exec('ROLLBACK');
       return null;
     }
-    d.prepare("UPDATE jobs SET status = 'processing', owner = ?, heartbeat = ?, updated_at = ? WHERE id = ? AND status = 'queued'").run(
-      process.pid,
-      now,
-      now,
-      Number(row.id),
-    );
+    d.prepare(
+      "UPDATE jobs SET status = 'processing', owner = ?, heartbeat = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
+    ).run(process.pid, now, now, Number(row.id));
     d.exec('COMMIT');
     return rowToJob(row);
   } catch (e) {
@@ -129,7 +143,13 @@ export function claimNextJob(): QueueJob | null {
   }
 }
 
-export function updateJob(id: number, fields: Partial<Pick<QueueJob, 'status' | 'progress' | 'chunks' | 'error' | 'attempts' | 'nextAttemptAt'>>): void {
+export function updateJob(
+  id: number,
+  fields: Partial<
+    Pick<QueueJob, 'status' | 'progress' | 'chunks' | 'error' | 'attempts' | 'nextAttemptAt'>
+  >,
+  owner?: number,
+): void {
   const d = getQueueDb();
   const sets: string[] = [];
   const vals: (string | number | null)[] = [];
@@ -142,14 +162,27 @@ export function updateJob(id: number, fields: Partial<Pick<QueueJob, 'status' | 
   sets.push('updated_at = ?');
   vals.push(Date.now());
   vals.push(id);
-  d.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  if (owner != null) {
+    vals.push(owner);
+    d.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ? AND owner = ?`).run(...vals);
+  } else {
+    d.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  }
 }
 
-export function heartbeatJob(id: number): void {
+export function heartbeatJob(id: number, owner?: number): void {
   const now = Date.now();
-  getQueueDb()
-    .prepare('UPDATE jobs SET heartbeat = ?, updated_at = ? WHERE id = ? AND status = ?')
-    .run(now, now, id, 'processing');
+  if (owner != null) {
+    getQueueDb()
+      .prepare(
+        'UPDATE jobs SET heartbeat = ?, updated_at = ? WHERE id = ? AND status = ? AND owner = ?',
+      )
+      .run(now, now, id, 'processing', owner);
+  } else {
+    getQueueDb()
+      .prepare('UPDATE jobs SET heartbeat = ?, updated_at = ? WHERE id = ? AND status = ?')
+      .run(now, now, id, 'processing');
+  }
 }
 
 // Lease expiry: requeue processing jobs whose owner stopped heartbeating.
@@ -228,7 +261,9 @@ export function migrateLegacyQueueFile(): void {
           String(j.source ?? ''),
           j.reindex ? 1 : 0,
           status,
-          status === 'queued' ? String(j.progress ?? 'queued (migrated)') : String(j.progress ?? ''),
+          status === 'queued'
+            ? String(j.progress ?? 'queued (migrated)')
+            : String(j.progress ?? ''),
           j.chunks != null ? Number(j.chunks) : null,
           j.error ? String(j.error) : null,
           Number(j.attempts ?? 0),
@@ -252,10 +287,17 @@ export function migrateLegacyQueueFile(): void {
   }
 }
 
-export function queueStats(): { active: number; queued: number; processing: number } {
+// Returns milliseconds until the next queued job becomes due, or null if no
+// queued/processing jobs remain at all (so the pump can stop idling).
+export function nextQueueWaitMs(): number | null {
   const d = getQueueDb();
-  const active = Number((d.prepare("SELECT count(*) c FROM jobs WHERE status IN ('queued','processing')").get() as any).c);
-  const queued = Number((d.prepare("SELECT count(*) c FROM jobs WHERE status = 'queued'").get() as any).c);
-  const processing = Number((d.prepare("SELECT count(*) c FROM jobs WHERE status = 'processing'").get() as any).c);
-  return { active, queued, processing };
+  const now = Date.now();
+  const nextQueued = d
+    .prepare("SELECT MIN(next_attempt_at) AS t FROM jobs WHERE status = 'queued'")
+    .get() as any;
+  if (nextQueued?.t != null) {
+    return Math.max(0, Number(nextQueued.t) - now);
+  }
+  const hasProc = d.prepare("SELECT 1 FROM jobs WHERE status = 'processing' LIMIT 1").get();
+  return hasProc ? 10_000 : null;
 }

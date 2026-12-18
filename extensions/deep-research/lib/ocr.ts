@@ -42,39 +42,61 @@ export function isScannedPdf(sections: { text: string }[], pageCount: number): b
   return total / pageCount < MIN_CHARS_PER_PAGE;
 }
 
-const PAGE_MARKERS = [
-  /<!--\s*page\s*\d+\s*-->/gi,
-  /-{5,}\s*page\s*\d+\s*-{5,}/gi,
-  /={5,}\s*page\s*\d+\s*={5,}/gi,
-  /#{2,}\s*page\s*\d+\s*/gi,
-  /\f/gi,
+const EXPLICIT_PAGE_MARKERS = [
+  /<!--\s*page\s*(\d+)\s*-->/gi,
+  /-{5,}\s*page\s*(\d+)\s*-{5,}/gi,
+  /={5,}\s*page\s*(\d+)\s*={5,}/gi,
 ];
 
-function splitPages(md: string): string[] {
-  // Find the earliest marker hit and split on it, preserving marker text.
-  const hits: { idx: number; len: number }[] = [];
-  for (const re of PAGE_MARKERS) {
-    for (const m of md.matchAll(re)) hits.push({ idx: m.index ?? 0, len: m[0].length });
+const MARKER_ERR_RE = /^<!--\s*marker\s+(?:failed|timeout)\b([\s\S]*?)-->$/i;
+
+export function isMarkerErrorStub(md: string): string | null {
+  const m = md.trim().match(MARKER_ERR_RE);
+  return m ? m[0].replace(/^<!--\s*|\s*-->$/g, '').trim() : null;
+}
+
+function splitNumberedPages(md: string): Array<{ page: number; text: string }> | null {
+  // Match explicit server-emitted page markers (not body markdown headings like "## Page 2")
+  // and preserve the real page number N so blank pages never shift later pages.
+  const hits: { idx: number; len: number; page: number }[] = [];
+  for (const re of EXPLICIT_PAGE_MARKERS) {
+    for (const m of md.matchAll(re)) {
+      const page = parseInt(m[1], 10);
+      if (!Number.isNaN(page) && page >= 1) {
+        hits.push({ idx: m.index ?? 0, len: m[0].length, page });
+      }
+    }
   }
-  if (!hits.length) return [md];
+  if (!hits.length) return null;
   hits.sort((a, b) => a.idx - b.idx);
-  const pages: string[] = [];
-  let start = 0;
-  for (const h of hits) {
-    if (h.idx > start) pages.push(md.slice(start, h.idx));
-    start = h.idx + h.len;
+  const out: Array<{ page: number; text: string }> = [];
+  const lead = md.slice(0, hits[0].idx).trim();
+  if (lead) out.push({ page: Math.max(1, hits[0].page - 1), text: lead });
+  for (let i = 0; i < hits.length; i++) {
+    const start = hits[i].idx + hits[i].len;
+    const end = i + 1 < hits.length ? hits[i + 1].idx : md.length;
+    const text = md.slice(start, end).trim();
+    if (text) out.push({ page: hits[i].page, text });
   }
-  if (start < md.length) pages.push(md.slice(start));
-  return pages.map((p) => p.trim()).filter(Boolean);
+  return out;
 }
 
 // Marker/Surya block tree → per-page sections. The server emits <!-- page N -->
-// markers (splitPages below); if the markdown has no page markers we fall back
-// to markdown headings as section boundaries, else a single section.
+// markers (splitNumberedPages above); if the markdown has no explicit markers,
+// fall back to form-feeds (\f), then markdown headings, else a single section.
 export function markdownToSections(md: string): OcrSection[] {
-  const pages = splitPages(md);
-  if (pages.length > 1) {
-    return pages.map((text, i) => ({ heading: `Page ${i + 1}`, page: i + 1, text }));
+  const numbered = splitNumberedPages(md);
+  if (numbered && numbered.length) {
+    return numbered.map(({ page, text }) => ({ heading: `Page ${page}`, page, text }));
+  }
+  if (md.includes('\f')) {
+    const ffPages = md.split('\f');
+    const out: OcrSection[] = [];
+    for (let i = 0; i < ffPages.length; i++) {
+      const text = ffPages[i].trim();
+      if (text) out.push({ heading: `Page ${i + 1}`, page: i + 1, text });
+    }
+    if (out.length) return out;
   }
   // No page markers: split on markdown headings (# / ## / ### ...).
   const sections: OcrSection[] = [];
@@ -127,22 +149,27 @@ export async function ocrPdf(
 
   // 1) async job: single upload, immediate job_id
   let jobId: string | null = null;
+  let resp: Response;
   try {
     progress?.('Submitting OCR job to server (async; upload once, result when ready)...');
-    const resp = await fetch(`${baseUrl}/jobs`, {
+    resp = await fetch(`${baseUrl}/jobs`, {
       method: 'POST',
       body: makeFd(),
       signal: AbortSignal.timeout(120_000),
     });
-    if (resp.ok) {
-      const data = await resp.json();
-      jobId = typeof data?.job_id === 'string' ? data.job_id : null;
-    }
-    // !resp.ok (404/405) → server predates /jobs: fall through to sync path
   } catch {
     // network failure (tunnel down): let the caller (queue) retry — the job
     // was never accepted, nothing is lost
     throw new Error('OCR job submission failed (server unreachable)');
+  }
+  if (resp.ok) {
+    const data = await resp.json();
+    jobId = typeof data?.job_id === 'string' ? data.job_id : null;
+  } else if (resp.status !== 404 && resp.status !== 405) {
+    // Only 404/405 indicates a server without /jobs (e.g. ocr-light). 5xx or 4xx
+    // errors should fail directly instead of re-uploading to /file_parse.
+    const body = await resp.text().catch(() => '');
+    throw new Error(`OCR request failed: HTTP ${resp.status} ${body.slice(0, 300)}`);
   }
 
   if (jobId) {
@@ -153,21 +180,40 @@ export async function ocrPdf(
       await new Promise((r) => setTimeout(r, OCR_POLL_MS));
       try {
         const r = await fetch(`${baseUrl}/jobs/${jobId}`, { signal: AbortSignal.timeout(15_000) });
+        if (r.status === 404) {
+          throw new Error(`OCR job ${jobId} not found on server`);
+        }
         if (!r.ok) continue; // transient server hiccup: keep polling
         const st = await r.json();
         lastStatus = st?.status ?? lastStatus;
-        if (lastStatus === 'done' && typeof st?.md_content === 'string' && st.md_content.trim()) {
-          progress?.('OCR complete (async job)');
-          return mdResult(st.md_content);
+        if (lastStatus === 'not_found') {
+          throw new Error(`OCR job ${jobId} not found on server`);
         }
         if (lastStatus === 'error') {
           throw new Error(`OCR job failed: ${st?.error ?? 'unknown error'}`);
+        }
+        if (lastStatus === 'done') {
+          const md = typeof st?.md_content === 'string' ? st.md_content : '';
+          const stub = md ? isMarkerErrorStub(md) : null;
+          if (stub) {
+            throw new Error(`OCR job failed: ${stub}`);
+          }
+          if (!md.trim()) {
+            throw new Error(`OCR job ${jobId} returned no markdown content`);
+          }
+          progress?.('OCR complete (async job)');
+          return mdResult(md);
         }
         progress?.(
           `OCR job ${lastStatus} on server (${Math.round((Date.now() - (deadline - OCR_JOB_TIMEOUT_MS)) / 1000)}s elapsed)...`,
         );
       } catch (e) {
-        if (e instanceof Error && /OCR job failed/.test(e.message)) throw e;
+        if (
+          e instanceof Error &&
+          /OCR job (?:failed|.+ not found|.+ returned no markdown)/.test(e.message)
+        ) {
+          throw e;
+        }
         progress?.('OCR server unreachable while polling — will retry...');
       }
     }
@@ -178,16 +224,16 @@ export async function ocrPdf(
 
   // 3) sync fallback (servers without /jobs)
   progress?.('Submitting to OCR server (sync /file_parse)...');
-  const resp = await fetch(`${baseUrl}/file_parse`, {
+  const syncResp = await fetch(`${baseUrl}/file_parse`, {
     method: 'POST',
     body: makeFd(),
     signal: AbortSignal.timeout(30 * 60 * 1000),
   });
-  if (!resp.ok) {
-    const body = await resp.text().catch(() => '');
-    throw new Error(`OCR request failed: HTTP ${resp.status} ${body.slice(0, 300)}`);
+  if (!syncResp.ok) {
+    const body = await syncResp.text().catch(() => '');
+    throw new Error(`OCR request failed: HTTP ${syncResp.status} ${body.slice(0, 300)}`);
   }
-  const data = await resp.json();
+  const data = await syncResp.json();
   // Results are keyed by upload filename stem (e.g. "paper"), not "paper.pdf".
   let md: unknown;
   const results = data?.results;
@@ -198,17 +244,23 @@ export async function ocrPdf(
   if (typeof md !== 'string' || !md.trim()) {
     throw new Error('OCR returned no markdown content');
   }
+  const stub = isMarkerErrorStub(md);
+  if (stub) {
+    throw new Error(`OCR request failed: ${stub}`);
+  }
   return mdResult(md);
 }
 
 // Best-effort page count from the markdown (used for docs.pages metadata only).
 function sectionsPageGuess(md: string): number {
   let max = 0;
-  for (const re of PAGE_MARKERS) {
+  for (const re of EXPLICIT_PAGE_MARKERS) {
     for (const m of md.matchAll(re)) {
-      const n = parseInt(m[0].replace(/\D/g, ''), 10);
+      const n = parseInt(m[1], 10);
       if (!Number.isNaN(n) && n > max) max = n;
     }
   }
-  return max || 1;
+  if (max > 0) return max;
+  if (md.includes('\f')) return md.split('\f').length;
+  return 1;
 }

@@ -14,7 +14,7 @@ author's site, ~5.7 MB), then index:
 document_index({ source: "<abs path to books/langtangen_fdm.pdf>", name: "langtangen-fdm" })
 ```
 
-The doc is searchable immediately after the call returns.
+`document_index` runs in the background; check `/doc_status` or `document_status` until it finishes before searching.
 
 ## The demo question
 

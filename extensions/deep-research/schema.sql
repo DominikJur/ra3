@@ -6,6 +6,7 @@
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 30000;
 
 CREATE TABLE IF NOT EXISTS docs (
   slug       TEXT PRIMARY KEY,
@@ -15,6 +16,7 @@ CREATE TABLE IF NOT EXISTS docs (
   hash       TEXT NOT NULL DEFAULT '',
   model      TEXT NOT NULL DEFAULT 'bge-m3',
   dim        INTEGER NOT NULL DEFAULT 1024,
+  ocr        TEXT NOT NULL DEFAULT 'unknown',
   lang       TEXT,                              -- 'en' | 'pl' | null (auto-detected)
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -42,3 +44,21 @@ CREATE TABLE IF NOT EXISTS sparse_terms (
   weight   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sparse_term ON sparse_terms(term);
+
+-- Persisted BM25 keyword index (maintained per-doc on ingest).
+CREATE TABLE IF NOT EXISTS bm25_postings (
+  term TEXT NOT NULL,
+  id   INTEGER NOT NULL,
+  tf   INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bm25_postings ON bm25_postings(term, id);
+
+CREATE TABLE IF NOT EXISTS bm25_doclen (
+  id  INTEGER PRIMARY KEY,
+  len INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bm25_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

@@ -31,7 +31,7 @@ client polls with tiny requests) and falls back to sync `/file_parse` for server
 ```bash
 uv venv ~/marker-venv --python 3.12
 source ~/marker-venv/bin/activate
-uv pip install marker-pdf fastapi uvicorn python-multipart
+uv pip install marker-pdf fastapi uvicorn python-multipart sqlite-vec
 uv pip install ninja                       # flashinfer JIT needs it (pip wheel, no apt)
 ```
 

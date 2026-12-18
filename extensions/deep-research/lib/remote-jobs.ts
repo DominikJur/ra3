@@ -10,7 +10,7 @@
 import { promises as fs, rmSync, mkdtempSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ocrBaseUrl, markdownToSections } from './ocr.ts';
+import { ocrBaseUrl, markdownToSections, isMarkerErrorStub } from './ocr.ts';
 import { chunkSections } from './chunk.ts';
 import { embedTexts, ingestChunks, listDocuments, importKb } from './kb-sqlite.ts';
 import { slugify } from './shared.ts';
@@ -46,7 +46,11 @@ async function writePendingJobs(jobs: PendingJob[]): Promise<void> {
   await fs.writeFile(PENDING_FILE, JSON.stringify(jobs, null, 2));
 }
 
-async function fetchWithRetry(url: string, init: RequestInit, attempts = MAX_ATTEMPTS): Promise<Response> {
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  attempts = MAX_ATTEMPTS,
+): Promise<Response> {
   let lastErr: Error | null = null;
   for (let i = 1; i <= attempts; i++) {
     try {
@@ -57,6 +61,15 @@ async function fetchWithRetry(url: string, init: RequestInit, attempts = MAX_ATT
     }
   }
   throw lastErr ?? new Error('fetch failed');
+}
+
+// Matches server/ocr/ocr-marker.py's stem sanitization so client keys and server keys always agree.
+function sanitizeStem(stem: string): string {
+  const s = stem
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^\.+/, '');
+  return s || 'doc';
 }
 
 // Upload one or more PDFs as a single remote job; record it as pending.
@@ -71,14 +84,31 @@ export async function submitRemoteJob(
   const fd = new FormData();
   const files: PendingFile[] = [];
   const slugMap: Record<string, string> = {};
+  const usedStems = new Set<string>();
+  const multi = sources.length > 1;
   for (const src of sources) {
     const buf = await fs.readFile(src);
     const name = path.basename(src);
-    const stem = name.replace(/\.pdf$/i, '') || 'doc';
-    const slug = opts.name ? slugify(opts.name) : slugify(stem);
+    const rawStem = name.replace(/\.pdf$/i, '') || 'doc';
+    const baseStem = sanitizeStem(rawStem);
+    let stem = baseStem;
+    let idx = 2;
+    while (usedStems.has(stem)) {
+      stem = `${baseStem}_${idx++}`;
+    }
+    usedStems.add(stem);
+    const slug = opts.name
+      ? multi
+        ? slugify(`${opts.name}-${stem}`)
+        : slugify(opts.name)
+      : slugify(stem);
     files.push({ stem, name, slug, source: src });
     slugMap[stem] = slug;
-    fd.append('files', new Blob([buf as unknown as BlobPart], { type: 'application/pdf' }), name);
+    fd.append(
+      'files',
+      new Blob([buf as unknown as BlobPart], { type: 'application/pdf' }),
+      `${stem}.pdf`,
+    );
   }
   // ask the server to also build per-doc KB bundles (chunk + embed + sqlite)
   fd.append('kb', '1');
@@ -90,7 +120,9 @@ export async function submitRemoteJob(
     signal: AbortSignal.timeout(600_000), // big multi-PDF uploads over a slow tunnel
   });
   if (!resp.ok) {
-    throw new Error(`remote submit failed: HTTP ${resp.status} ${(await resp.text()).slice(0, 300)}`);
+    throw new Error(
+      `remote submit failed: HTTP ${resp.status} ${(await resp.text()).slice(0, 300)}`,
+    );
   }
   const data = await resp.json();
   const pending = await readPendingJobs();
@@ -103,7 +135,9 @@ export async function submitRemoteJob(
 export async function remoteJobStatus(job_id: string): Promise<any> {
   const base = ocrBaseUrl();
   if (!base) return { status: 'unknown', error: 'no OCR_BASE_URL' };
-  const resp = await fetchWithRetry(`${base}/jobs/${job_id}`, { signal: AbortSignal.timeout(30_000) });
+  const resp = await fetchWithRetry(`${base}/jobs/${job_id}`, {
+    signal: AbortSignal.timeout(30_000),
+  });
   if (!resp.ok) throw new Error(`job status failed: HTTP ${resp.status}`);
   return resp.json();
 }
@@ -136,6 +170,10 @@ export async function pullFinishedJobs(opts: { replace?: boolean } = {}): Promis
       waiting.push(`${job.job_id} (${st.progress ?? 'queued'})`);
       continue;
     }
+    if (st.status === 'not_found') {
+      failed.push({ job_id: job.job_id, error: 'job not found on server' });
+      continue;
+    }
     if (st.status === 'error') {
       failed.push({ job_id: job.job_id, error: st.error ?? 'job error' });
       continue;
@@ -146,14 +184,22 @@ export async function pullFinishedJobs(opts: { replace?: boolean } = {}): Promis
     }
 
     const results = st.results ?? {};
+    let jobFailed = false;
     for (const f of job.files) {
       if (existing.has(f.slug) && !opts.replace) {
         pulled.push(`${f.slug} (already indexed, skipped)`);
         continue;
       }
-      const entry = results[f.stem] ?? {};
+      // Fall back to sanitized stem lookup for pending jobs created before stem sanitization.
+      const entry = results[f.stem] ?? results[sanitizeStem(f.stem)] ?? {};
+      if (typeof entry.error === 'string' && entry.error) {
+        failed.push({ job_id: job.job_id, error: `${f.slug}: ${entry.error}` });
+        jobFailed = true;
+        continue;
+      }
       // Preferred path: the server already chunked + embedded -> download the KB
       // bundle and merge it (no local OCR/chunk/embed work at all).
+      let bundleErr: string | null = null;
       if (typeof entry.kb_bundle === 'string') {
         try {
           const res = await importKbBundle(base, job.job_id, f.slug, entry.kb_bundle);
@@ -161,36 +207,45 @@ export async function pullFinishedJobs(opts: { replace?: boolean } = {}): Promis
           existing.add(f.slug);
           continue;
         } catch (e) {
+          bundleErr = (e as Error).message;
           // fall through to the markdown path below (bundle broken -> rebuild locally)
-          if (entry.kb_error) {
-            failed.push({ job_id: job.job_id, error: `${f.slug}: kb bundle failed on the server: ${entry.kb_error}` });
-            continue;
-          }
         }
       }
-      // Fallback: plain markdown, chunk + embed + ingest locally (legacy jobs).
+      // Fallback: plain markdown, chunk + embed + ingest locally (legacy jobs or bundle error).
       const md = entry.md_content;
-      if (typeof md !== 'string' || !md.trim()) {
-        failed.push({ job_id: job.job_id, error: `no OCR result for ${f.stem}` });
+      const stub = typeof md === 'string' ? isMarkerErrorStub(md) : null;
+      if (typeof md !== 'string' || !md.trim() || stub) {
+        const reason =
+          stub ??
+          (entry.kb_error ? `kb bundle failed on server: ${entry.kb_error}` : null) ??
+          bundleErr ??
+          `no OCR result for ${f.stem}`;
+        failed.push({ job_id: job.job_id, error: `${f.slug}: ${reason}` });
+        jobFailed = true;
         continue;
       }
-      const sections = markdownToSections(md);
-      const pageCount = sections.reduce((m, s) => Math.max(m, s.page), 1) || 1;
-      const chunks = chunkSections(sections, 2000);
-      const { dense, sparse } = await embedTexts(chunks.map((c) => c.text));
-      ingestChunks({
-        slug: f.slug,
-        source: f.source,
-        pages: pageCount,
-        chunks,
-        dense,
-        sparse,
-        ocr: 'marker',
-      });
-      existing.add(f.slug);
-      pulled.push(`${f.slug} (${chunks.length} chunks, ${pageCount}p)`);
+      try {
+        const sections = markdownToSections(md);
+        const pageCount = sections.reduce((m, s) => Math.max(m, s.page), 1) || 1;
+        const chunks = chunkSections(sections, 2000);
+        const { dense, sparse } = await embedTexts(chunks.map((c) => c.text));
+        ingestChunks({
+          slug: f.slug,
+          source: f.source,
+          pages: pageCount,
+          chunks,
+          dense,
+          sparse,
+          ocr: 'marker',
+        });
+        existing.add(f.slug);
+        pulled.push(`${f.slug} (${chunks.length} chunks, ${pageCount}p)`);
+      } catch (e) {
+        failed.push({ job_id: job.job_id, error: `${f.slug}: ${(e as Error).message}` });
+        jobFailed = true;
+      }
     }
-    job.pulled = true;
+    if (!jobFailed) job.pulled = true;
   }
 
   await writePendingJobs(pending);

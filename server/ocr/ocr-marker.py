@@ -29,8 +29,9 @@ import uuid
 import gzip
 import sqlite3
 from html import unescape
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI()
 
@@ -42,8 +43,18 @@ MARKER_BIN = os.environ.get("MARKER_BIN") or os.path.join(
 JOBS_DIR = os.environ.get("OCR_JOBS_DIR", os.path.expanduser("~/.ocr-jobs"))
 os.makedirs(JOBS_DIR, exist_ok=True)
 JOB_LOCK = threading.Lock()  # serialize marker runs: one GPU job at a time
+STATE_LOCK = threading.Lock()  # serialize atomic state.json reads/writes
 EMBED_URL = os.environ.get("EMBED_BASE_URL", "http://127.0.0.1:8001")
 DIM = 1024
+
+
+def _sanitize_name(raw: str, fallback: str = "doc") -> str:
+    """Sanitize a filename stem or slug so it can never traverse directories.
+    Matches client-side sanitizeStem() in lib/remote-jobs.ts."""
+    base = os.path.basename(raw or "")
+    s = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    s = re.sub(r"\.{2,}", "_", s).lstrip(".")
+    return s or fallback
 
 # ---- local pipeline: chunk + embed + per-doc KB bundle ----------------------
 # The KB bundle is a small SQLite file with the SAME schema as the client's
@@ -159,7 +170,8 @@ def build_kb_bundle(job_id: str, stem: str, slug: str, source_name: str, section
 
     bundle_dir = os.path.join(_job_path(job_id), "kb")
     os.makedirs(bundle_dir, exist_ok=True)
-    raw = os.path.join(bundle_dir, f"{slug}.sqlite")
+    safe_slug = _sanitize_name(slug)
+    raw = os.path.join(bundle_dir, f"{safe_slug}.sqlite")
     gz = raw + ".gz"
     if os.path.exists(raw):
         os.remove(raw)
@@ -263,10 +275,9 @@ def _leaf_md(html: str) -> str:
     return unescape(h).strip()
 
 
-def tree_to_pages(root: dict) -> list[str]:
-    """Walk Marker's JSON block tree, emit ['page 1 md', 'page 2 md', ...] (1-indexed)."""
+def tree_to_pages(root: dict) -> list[tuple[int, str]]:
+    """Walk Marker's JSON block tree, emit [(page_num, page_md), ...] (1-indexed, real PDF pages)."""
     pages: dict[int, list[str]] = {}
-    order: dict[int, int] = {}
 
     def walk(node: dict) -> None:
         nid = node.get("id") or ""
@@ -274,7 +285,6 @@ def tree_to_pages(root: dict) -> list[str]:
         page = int(m.group(1)) + 1 if m else 1
         if page not in pages:
             pages[page] = []
-            order[page] = len(pages)
         html = node.get("html") or ""
         children = node.get("children") or []
         if html:
@@ -287,7 +297,7 @@ def tree_to_pages(root: dict) -> list[str]:
     walk(root)
     if not pages:
         return []
-    return ["\n\n".join(pages[n]) for n in sorted(order, key=order.get)]
+    return [(n, "\n\n".join(pages[n])) for n in sorted(pages) if pages[n]]
 
 
 def run_marker(pdf_path: str, out_dir: str, stem: str) -> str:
@@ -326,8 +336,18 @@ def run_marker(pdf_path: str, out_dir: str, stem: str) -> str:
     page_mds = tree_to_pages(tree)
     if not page_mds:
         return ""
-    # Emit <!-- page N --> markers so the client splitter assigns correct KB pages.
-    return "\n\n".join(f"<!-- page {i + 1} -->\n{md}" for i, md in enumerate(page_mds))
+    # Emit <!-- page N --> markers using the real page number N so blank pages never shift later pages.
+    return "\n\n".join(f"<!-- page {page_num} -->\n{md}" for page_num, md in page_mds)
+
+
+def _run_marker_sync(data: bytes, stem: str) -> str:
+    with tempfile.TemporaryDirectory() as tmp:
+        pdf_path = os.path.join(tmp, f"{stem}.pdf")
+        out_dir = os.path.join(tmp, "out")
+        with open(pdf_path, "wb") as fh:
+            fh.write(data)
+        with JOB_LOCK:
+            return run_marker(pdf_path, out_dir, stem)
 
 
 @app.post("/file_parse")
@@ -335,20 +355,19 @@ async def file_parse(files: list[UploadFile] = File(...)):
     out: dict[str, dict[str, str]] = {}
     for f in files:
         data = await f.read()
-        name = f.filename or "doc"
-        stem = name.rsplit(".", 1)[0] if "." in name else name
-        with tempfile.TemporaryDirectory() as tmp:
-            pdf_path = os.path.join(tmp, f"{stem}.pdf")
-            out_dir = os.path.join(tmp, "out")
-            with open(pdf_path, "wb") as fh:
-                fh.write(data)
-            try:
-                md = run_marker(pdf_path, out_dir, stem)
-            except subprocess.TimeoutExpired:
-                md = f"<!-- marker timeout after {OCR_TIMEOUT}s -->"
-            except subprocess.CalledProcessError as e:
-                md = f"<!-- marker failed: {e.stderr.decode('utf-8', 'replace')[:500]} -->"
-            out[stem] = {"md_content": md}
+        name = os.path.basename(f.filename or "doc")
+        raw_stem = name.rsplit(".", 1)[0] if "." in name else name
+        stem = _sanitize_name(raw_stem)
+        try:
+            md = await run_in_threadpool(_run_marker_sync, data, stem)
+        except subprocess.TimeoutExpired as e:
+            raise HTTPException(
+                status_code=504, detail=f"marker timeout after {OCR_TIMEOUT}s"
+            ) from e
+        except subprocess.CalledProcessError as e:
+            err = e.stderr.decode("utf-8", "replace")[:500]
+            raise HTTPException(status_code=500, detail=f"marker failed: {err}") from e
+        out[stem] = {"md_content": md}
     return {"results": out}
 
 
@@ -365,33 +384,37 @@ def _job_path(job_id: str) -> str:
 
 def _write_state(job_id: str, **fields) -> None:
     p = os.path.join(_job_path(job_id), "state.json")
-    try:
-        st = {}
-        if os.path.exists(p):
-            with open(p, encoding="utf-8") as fh:
-                st = json.load(fh)
-        st.update(fields)
-        st["updatedAt"] = time.time()
-        with open(p, "w", encoding="utf-8") as fh:
-            json.dump(st, fh)
-    except Exception:
-        pass
+    tmp_p = f"{p}.tmp"
+    with STATE_LOCK:
+        try:
+            st = {}
+            if os.path.exists(p):
+                with open(p, encoding="utf-8") as fh:
+                    st = json.load(fh)
+            st.update(fields)
+            st["updatedAt"] = time.time()
+            with open(tmp_p, "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+            os.replace(tmp_p, p)
+        except Exception:
+            pass
 
 
 def _load_state(job_id: str) -> dict:
     p = os.path.join(_job_path(job_id), "state.json")
-    if os.path.exists(p):
-        try:
-            with open(p, encoding="utf-8") as fh:
-                return json.load(fh)
-        except Exception:
-            pass
+    with STATE_LOCK:
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    return json.load(fh)
+            except Exception:
+                pass
     return {}
 
 
 def _run_job_worker(job_id: str) -> None:
     """Process every file of a (possibly multi-file) job serially; results are
-    stored per stem: state.json -> {results: {<stem>: {md_content, kb_bundle?}}}.
+    stored per stem: state.json -> {results: {<stem>: {md_content, kb_bundle?, error?}}}.
     When the job was submitted with kb=1, each file is also chunked + embedded
     and shipped as a per-doc KB sqlite bundle (kb_bundle = relative path)."""
     try:
@@ -400,12 +423,22 @@ def _run_job_worker(job_id: str) -> None:
         files = st.get("files") or []
         want_kb = bool(st.get("kb"))
         slugs = st.get("slugs") or {}
-        results = {}
+        # Preserve already-finished files across server restarts instead of re-OCRing from 0.
+        results: dict = dict(st.get("results") or {})
         for i, fi in enumerate(files):
-            stem = fi.get("stem") or "doc"
+            stem = _sanitize_name(fi.get("stem") or "doc")
+            prev = results.get(stem)
+            if (
+                isinstance(prev, dict)
+                and not prev.get("error")
+                and isinstance(prev.get("md_content"), str)
+                and prev["md_content"].strip()
+                and (not want_kb or isinstance(prev.get("kb_bundle"), str))
+            ):
+                continue
             pdf_path = os.path.join(_job_path(job_id), "input", f"{stem}.pdf")
             if not os.path.exists(pdf_path):
-                results[stem] = {"md_content": f"<!-- input missing for {stem} -->"}
+                results[stem] = {"error": f"input missing for {stem}"}
                 continue
             _write_state(
                 job_id, progress=f"file {i + 1}/{len(files)}: {fi.get('name', stem)}"
@@ -415,34 +448,68 @@ def _run_job_worker(job_id: str) -> None:
                     md = run_marker(
                         pdf_path, os.path.join(_job_path(job_id), "out"), stem
                     )
-                entry: dict = {"md_content": md}
-                if want_kb:
-                    try:
-                        sections = markdown_to_sections(md)
-                        slug = slugs.get(stem) or stem
-                        bundle = build_kb_bundle(
-                            job_id, stem, slug, fi.get("name", stem), sections, sections_page_guess(md)
-                        )
-                        entry["kb_bundle"] = os.path.relpath(bundle, _job_path(job_id)).replace("\\", "/")
-                    except Exception as e:  # noqa: BLE001
-                        entry["kb_error"] = str(e)
-                results[stem] = entry
+                if not md.strip():
+                    results[stem] = {"error": "marker returned empty markdown"}
+                else:
+                    entry: dict = {"md_content": md}
+                    if want_kb:
+                        try:
+                            sections = markdown_to_sections(md)
+                            slug = slugs.get(stem) or stem
+                            bundle = build_kb_bundle(
+                                job_id,
+                                stem,
+                                slug,
+                                fi.get("name", stem),
+                                sections,
+                                sections_page_guess(md),
+                            )
+                            entry["kb_bundle"] = os.path.relpath(
+                                bundle, _job_path(job_id)
+                            ).replace("\\", "/")
+                        except Exception as e:  # noqa: BLE001
+                            entry["kb_error"] = str(e)
+                    results[stem] = entry
             except subprocess.TimeoutExpired:
-                results[stem] = {
-                    "md_content": f"<!-- marker timeout after {OCR_TIMEOUT}s -->"
-                }
+                results[stem] = {"error": f"marker timeout after {OCR_TIMEOUT}s"}
+            except subprocess.CalledProcessError as e:
+                err = e.stderr.decode("utf-8", "replace")[:500]
+                results[stem] = {"error": f"marker failed: {err}"}
             except Exception as e:  # noqa: BLE001
-                results[stem] = {"md_content": f"<!-- marker failed: {e} -->"}
+                results[stem] = {"error": f"marker failed: {e}"}
             _write_state(
                 job_id, results=results, progress=f"file {i + 1}/{len(files)} done"
             )
-        _write_state(
-            job_id,
-            status="done",
-            results=results,
-            progress=f"{len(files)} file(s)",
-            finishedAt=time.time(),
+        errors = [
+            f"{stem}: {entry['error']}"
+            for stem, entry in results.items()
+            if isinstance(entry, dict) and entry.get("error")
+        ]
+        succeeded = sum(
+            1
+            for entry in results.values()
+            if isinstance(entry, dict)
+            and not entry.get("error")
+            and isinstance(entry.get("md_content"), str)
+            and entry["md_content"].strip()
         )
+        if files and succeeded == 0:
+            _write_state(
+                job_id,
+                status="error",
+                error="; ".join(errors) or "OCR produced no markdown content",
+                results=results,
+                progress=f"0/{len(files)} succeeded",
+                finishedAt=time.time(),
+            )
+        else:
+            _write_state(
+                job_id,
+                status="done",
+                results=results,
+                progress=f"{succeeded}/{len(files)} file(s)",
+                finishedAt=time.time(),
+            )
     except Exception as e:  # noqa: BLE001
         _write_state(job_id, status="error", error=str(e))
     finally:
@@ -483,11 +550,18 @@ async def create_job(
     d = _job_path(job_id)
     os.makedirs(os.path.join(d, "input"), exist_ok=True)
     file_list: list[dict] = []
+    used_stems: set[str] = set()
     for f in files:
         data = await f.read()
-        name = f.filename or "doc.pdf"
+        name = os.path.basename(f.filename or "doc.pdf")
         stem = name.rsplit(".", 1)[0] if "." in name else name
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", stem) or "doc"
+        base_safe = _sanitize_name(stem)
+        safe = base_safe
+        idx = 2
+        while safe in used_stems:
+            safe = f"{base_safe}_{idx}"
+            idx += 1
+        used_stems.add(safe)
         with open(os.path.join(d, "input", f"{safe}.pdf"), "wb") as fh:
             fh.write(data)
         file_list.append({"stem": safe, "name": name})
@@ -543,10 +617,11 @@ async def list_jobs(status: str | None = None):
 @app.get("/jobs/{job_id}")
 async def get_job(job_id: str):
     d = _job_path(job_id)
-    if not os.path.isdir(d) or not re.fullmatch(r"[0-9a-f]{12}", job_id):
-        return {"status": "not_found"}
-    with open(os.path.join(d, "state.json"), encoding="utf-8") as fh:
-        st = json.load(fh)
+    if not re.fullmatch(r"[0-9a-f]{12}", job_id) or not os.path.isdir(d):
+        raise HTTPException(status_code=404, detail="job not found")
+    st = _load_state(job_id)
+    if not st:
+        raise HTTPException(status_code=404, detail="job state not found")
     # keep the response small: md_content only when done; for single-file jobs
     # also keep the legacy top-level md_content so old clients keep working
     md_content = None
@@ -573,10 +648,13 @@ async def get_job(job_id: str):
 @app.get("/jobs/{job_id}/kb/{slug}")
 async def get_kb_bundle(job_id: str, slug: str):
     """Download a finished per-doc KB bundle (gzipped sqlite)."""
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", slug)
-    path = os.path.join(_job_path(job_id), "kb", f"{safe}.sqlite.gz")
-    if not os.path.isfile(path) or not re.fullmatch(r"[0-9a-f]{12}", job_id):
-        return {"status": "not_found", "error": f"no KB bundle for {slug}"}
+    if not re.fullmatch(r"[0-9a-f]{12}", job_id):
+        raise HTTPException(status_code=404, detail="job not found")
+    safe = _sanitize_name(slug)
+    kb_dir = os.path.realpath(os.path.join(_job_path(job_id), "kb"))
+    path = os.path.realpath(os.path.join(kb_dir, f"{safe}.sqlite.gz"))
+    if not path.startswith(kb_dir + os.sep) or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail=f"no KB bundle for {slug}")
     return FileResponse(path, media_type="application/gzip", filename=f"{safe}.sqlite.gz")
 
 

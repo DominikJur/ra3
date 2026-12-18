@@ -18,6 +18,7 @@
 #   pip install -r requirements.txt
 #   python embed-server.py            # serves 127.0.0.1:8001
 import os
+import threading
 import torch
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -33,6 +34,7 @@ USE_FP16 = (
 
 app = FastAPI()
 model = BGEM3FlagModel("BAAI/bge-m3", use_fp16=USE_FP16)
+EMBED_LOCK = threading.Lock()
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 
@@ -48,14 +50,15 @@ def health():
 
 @app.post("/embed")
 def embed(req: Req):
-    out = model.encode(
-        req.texts,
-        return_dense=True,
-        return_sparse=req.return_sparse,
-        return_colbert_vecs=False,
-        batch_size=32,
-        max_length=512,
-    )
+    with EMBED_LOCK:
+        out = model.encode(
+            req.texts,
+            return_dense=True,
+            return_sparse=req.return_sparse,
+            return_colbert_vecs=False,
+            batch_size=32,
+            max_length=512,
+        )
     dense = [v.tolist() for v in out["dense_vecs"]]
     resp = {"dense": dense, "dim": len(dense[0]) if dense else 0}
     if req.return_sparse:

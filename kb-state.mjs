@@ -10,6 +10,7 @@
 // chunk's first line, then the slug. Reads kb.sqlite read-only (no sqlite-vec
 // needed for metadata).
 import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { readFile } from 'node:fs/promises';
@@ -17,13 +18,16 @@ import { readFile } from 'node:fs/promises';
 const KB_ROOT = process.env.KB_ROOT ?? path.join(os.homedir(), 'pi_research', 'books');
 const DB_PATH = path.join(KB_ROOT, 'kb.sqlite');
 
-const db = new DatabaseSync(DB_PATH);
-// same migration as the extension: OCR provenance column for pre-2026-08-27 KBs
-try {
-  db.exec("ALTER TABLE docs ADD COLUMN ocr TEXT NOT NULL DEFAULT 'unknown'");
-} catch {
-  /* already present */
+if (!existsSync(DB_PATH)) {
+  console.log(`KB is empty (no database at ${DB_PATH}).`);
+  process.exit(0);
 }
+
+const db = new DatabaseSync(DB_PATH, { readOnly: true });
+const hasOcrCol = db
+  .prepare('PRAGMA table_info(docs)')
+  .all()
+  .some((c) => c.name === 'ocr');
 
 async function pdfTitle(slug) {
   try {
@@ -55,9 +59,10 @@ function chunkTitle(slug) {
 }
 
 function loadDocs() {
+  const ocrSel = hasOcrCol ? 'ocr' : "'unknown' AS ocr";
   return db
     .prepare(
-      'SELECT slug, source, pages, chunks, model, dim, ocr, lang, created_at, hash FROM docs ORDER BY slug',
+      `SELECT slug, source, pages, chunks, model, dim, ${ocrSel}, lang, created_at, hash FROM docs ORDER BY slug`,
     )
     .all()
     .map((r) => ({
@@ -75,7 +80,13 @@ function loadDocs() {
 }
 
 function fmtOcr(ocr) {
-  const map = { marker: 'marker2/surya', tesseract: 'tesseract', pdfjs: 'none (pdfjs)', ocr: 'ocr server', unknown: 'unknown (pre-2026-08-27)' };
+  const map = {
+    marker: 'marker2/surya',
+    tesseract: 'tesseract',
+    pdfjs: 'none (pdfjs)',
+    ocr: 'ocr server',
+    unknown: 'unknown (pre-2026-08-27)',
+  };
   return map[ocr] ?? ocr;
 }
 
@@ -97,7 +108,9 @@ async function main() {
 
   if (!arg) {
     // list mode
-    console.log(`KB: ${docs.length} document(s) | ${db.prepare('SELECT count(*) c FROM chunks').get().c} chunks\n`);
+    console.log(
+      `KB: ${docs.length} document(s) | ${db.prepare('SELECT count(*) c FROM chunks').get().c} chunks\n`,
+    );
     docs.forEach((d, i) => {
       const title = titles.get(d.slug) || d.slug;
       console.log(
@@ -113,16 +126,21 @@ async function main() {
   if (!Number.isNaN(n) && n >= 1 && n <= docs.length) doc = docs[n - 1];
   else doc = docs.find((d) => d.slug === arg);
   if (!doc) {
-    console.error(`no document matches '${arg}' (use a list index or a slug; see 'node kb-state.mjs')`);
+    console.error(
+      `no document matches '${arg}' (use a list index or a slug; see 'node kb-state.mjs')`,
+    );
     process.exit(1);
   }
 
   const title = titles.get(doc.slug) || doc.slug;
   const sections = db
-    .prepare("SELECT page, section, count(*) c FROM chunks WHERE doc = ? GROUP BY page, section ORDER BY page, c DESC")
+    .prepare(
+      'SELECT page, section, count(*) c FROM chunks WHERE doc = ? GROUP BY page, section ORDER BY page, c DESC',
+    )
     .all(doc.slug);
   const perPage = new Map();
-  for (const s of sections) perPage.set(Number(s.page), (perPage.get(Number(s.page)) ?? 0) + Number(s.c));
+  for (const s of sections)
+    perPage.set(Number(s.page), (perPage.get(Number(s.page)) ?? 0) + Number(s.c));
   const topPages = [...perPage.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
 
   console.log(`\n=== ${title} ===`);
@@ -130,14 +148,22 @@ async function main() {
   console.log(`source:      ${doc.source || '(unknown)'}`);
   console.log(`pages:       ${doc.pages}`);
   console.log(`chunks:      ${doc.chunks}`);
-  console.log(`embedding:   ${doc.model}${doc.dim ? `, ${doc.dim}-dim` : ''}${doc.model === 'bge-m3' ? ' (FlagEmbedding BGE-M3, dense + learned-sparse)' : ''}`);
+  console.log(
+    `embedding:   ${doc.model}${doc.dim ? `, ${doc.dim}-dim` : ''}${doc.model === 'bge-m3' ? ' (FlagEmbedding BGE-M3, dense + learned-sparse)' : ''}`,
+  );
   console.log(`ocr method:  ${fmtOcr(doc.ocr)}`);
   console.log(`lang:        ${doc.lang || '(auto)'}`);
   console.log(`created:     ${doc.createdAt}`);
   console.log(`hash:        ${doc.hash || ''}`);
-  console.log(`chunk spread: ${topPages.map(([p, c]) => `p${p} x${c}`).join(', ')}${perPage.size > topPages.length ? `, +${perPage.size - topPages.length} more pages` : ''}`);
-  console.log(`sections:    ${[...new Set(sections.map((s) => s.section).filter(Boolean))].slice(0, 6).join(' | ') || '(none)'}`);
-  console.log(`provenance:  ${doc.ocr === 'unknown' ? 'indexed before the OCR provenance column existed (pre-2026-08-27)' : `OCR via ${fmtOcr(doc.ocr)}, embedded with ${doc.model}`}\n`);
+  console.log(
+    `chunk spread: ${topPages.map(([p, c]) => `p${p} x${c}`).join(', ')}${perPage.size > topPages.length ? `, +${perPage.size - topPages.length} more pages` : ''}`,
+  );
+  console.log(
+    `sections:    ${[...new Set(sections.map((s) => s.section).filter(Boolean))].slice(0, 6).join(' | ') || '(none)'}`,
+  );
+  console.log(
+    `provenance:  ${doc.ocr === 'unknown' ? 'indexed before the OCR provenance column existed (pre-2026-08-27)' : `OCR via ${fmtOcr(doc.ocr)}, embedded with ${doc.model}`}\n`,
+  );
 }
 
 main().catch((e) => {

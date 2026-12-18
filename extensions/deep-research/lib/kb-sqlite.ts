@@ -8,12 +8,17 @@
 import { DatabaseSync } from 'node:sqlite';
 import * as sqliteVec from 'sqlite-vec';
 import { Worker } from 'node:worker_threads';
-import { mkdirSync, existsSync, rmSync } from 'node:fs';
+import {
+  mkdirSync,
+  existsSync,
+  rmSync,
+  mkdtempSync,
+  createReadStream,
+  createWriteStream,
+} from 'node:fs';
 import { promises as fsp } from 'node:fs';
-import { gzip as gzipCb, gunzip as gunzipCb } from 'node:zlib';
-import { promisify } from 'node:util';
-const gzip = promisify(gzipCb);
-const gunzip = promisify(gunzipCb);
+import { createGzip, createGunzip } from 'node:zlib';
+import { pipeline } from 'node:stream/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,16 +105,24 @@ export function getDb(): DatabaseSync {
   // migration: v0 bm25_postings was WITHOUT ROWID + PK; v1 is plain + UNIQUE index
   // (index-free bulk rebuild is ~10 s faster at 15M rows). Drop v0 so SCHEMA recreates v1.
   try {
-    const sql = ((d.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='bm25_postings'").get() as any)?.sql ?? '') as string;
+    const sql = ((
+      db
+        .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='bm25_postings'")
+        .get() as any
+    )?.sql ?? '') as string;
     if (sql.includes('WITHOUT ROWID')) {
-      d.exec('DROP TABLE bm25_postings;');
+      db.exec('DROP TABLE bm25_postings;');
       db.exec(SCHEMA);
     }
   } catch {
     /* ignore */
   }
   // migration: OCR provenance column for KBs created before it existed
-  try { db.exec("ALTER TABLE docs ADD COLUMN ocr TEXT NOT NULL DEFAULT 'unknown'"); } catch { /* already present */ }
+  try {
+    db.exec("ALTER TABLE docs ADD COLUMN ocr TEXT NOT NULL DEFAULT 'unknown'");
+  } catch {
+    /* already present */
+  }
   return db;
 }
 
@@ -147,14 +160,86 @@ export async function embedTexts(
   for (let i = 0; i < texts.length; i += B) {
     const batch = texts.slice(i, i + B);
     const j = await embedBatchWithRetry(batch);
+    if (!Array.isArray(j?.dense) || j.dense.length !== batch.length) {
+      throw new Error(
+        `embed server returned malformed dense array: expected ${batch.length} vectors, got ${Array.isArray(j?.dense) ? j.dense.length : typeof j?.dense}`,
+      );
+    }
     for (let k = 0; k < batch.length; k++) {
-      dense.push(new Float32Array(j.dense[k]));
+      const vec = new Float32Array(j.dense[k]);
+      if (vec.length !== DIM) {
+        throw new Error(
+          `embed server returned wrong dense dimension at index ${k}: expected ${DIM}, got ${vec.length}`,
+        );
+      }
+      dense.push(vec);
       const m = new Map<string, number>();
       for (const [t, w] of Object.entries(j.sparse?.[k] ?? {})) m.set(t, w as number);
       sparse.push(m);
     }
   }
   return { dense, sparse };
+}
+
+function forEachIdBatch<T>(ids: T[], fn: (batch: T[], ph: string) => void, size = 500): void {
+  for (let i = 0; i < ids.length; i += size) {
+    const batch = ids.slice(i, i + size);
+    fn(batch, batch.map(() => '?').join(','));
+  }
+}
+
+// Incremental per-doc BM25 maintenance inside an active transaction: drop old chunk
+// postings/lengths for this doc, tokenize and insert new ones, and keep bm25_meta exact.
+function updateBm25ForDoc(
+  d: DatabaseSync,
+  oldIdsNum: number[],
+  inserted: Array<{ id: number; text: string }>,
+): void {
+  let oldBm25Count = 0;
+  let oldTotalLen = 0;
+  if (oldIdsNum.length) {
+    forEachIdBatch(oldIdsNum, (batch, ph) => {
+      for (const r of d
+        .prepare(`SELECT len FROM bm25_doclen WHERE id IN (${ph})`)
+        .all(...batch) as any[]) {
+        oldBm25Count++;
+        oldTotalLen += Number(r.len);
+      }
+      d.prepare(`DELETE FROM bm25_postings WHERE id IN (${ph})`).run(...batch);
+      d.prepare(`DELETE FROM bm25_doclen WHERE id IN (${ph})`).run(...batch);
+    });
+  }
+  const insLen = d.prepare('INSERT INTO bm25_doclen (id, len) VALUES (?,?)');
+  let totalLen = 0;
+  const bmBatch: any[] = [];
+  const flushBm = () => {
+    if (!bmBatch.length) return;
+    const ph = Array.from({ length: bmBatch.length / 3 }, () => '(?,?,?)').join(',');
+    d.prepare(`INSERT INTO bm25_postings (term, id, tf) VALUES ${ph}`).run(...bmBatch);
+    bmBatch.length = 0;
+  };
+  for (const c of inserted) {
+    const terms = tokenize(c.text);
+    totalLen += terms.length;
+    const tfMap = new Map<string, number>();
+    for (const t of terms) tfMap.set(t, (tfMap.get(t) ?? 0) + 1);
+    for (const [t, n] of tfMap) {
+      bmBatch.push(t, c.id, n);
+      if (bmBatch.length >= 900) flushBm();
+    }
+    insLen.run(BigInt(c.id), terms.length);
+  }
+  flushBm();
+  const metaGet = (k: string) =>
+    Number((d.prepare('SELECT value FROM bm25_meta WHERE key = ?').get(k) as any)?.value ?? 0);
+  d.prepare('INSERT OR REPLACE INTO bm25_meta (key, value) VALUES (?,?)').run(
+    'n',
+    String(Math.max(0, metaGet('n') + inserted.length - oldBm25Count)),
+  );
+  d.prepare('INSERT OR REPLACE INTO bm25_meta (key, value) VALUES (?,?)').run(
+    'totalLen',
+    String(Math.max(0, metaGet('totalLen') + totalLen - oldTotalLen)),
+  );
 }
 
 // Insert a fully-indexed doc (chunks + dense + sparse) atomically, replacing any prior copy.
@@ -174,9 +259,10 @@ export function ingestChunks(opts: {
   d.exec('BEGIN');
   try {
     if (oldIds.length) {
-      const ph = oldIds.map(() => '?').join(',');
-      d.prepare(`DELETE FROM vec_chunks WHERE chunk_id IN (${ph})`).run(...oldIds);
-      d.prepare(`DELETE FROM sparse_terms WHERE chunk_id IN (${ph})`).run(...oldIds);
+      forEachIdBatch(oldIds, (batch, ph) => {
+        d.prepare(`DELETE FROM vec_chunks WHERE chunk_id IN (${ph})`).run(...batch);
+        d.prepare(`DELETE FROM sparse_terms WHERE chunk_id IN (${ph})`).run(...batch);
+      });
     }
     d.prepare('DELETE FROM chunks WHERE doc = ?').run(opts.slug);
     d.prepare('DELETE FROM docs WHERE slug = ?').run(opts.slug);
@@ -196,62 +282,23 @@ export function ingestChunks(opts: {
     const ins = d.prepare('INSERT INTO chunks (doc, page, section, text) VALUES (?,?,?,?)');
     const insVec = d.prepare('INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?,?)');
     const insSp = d.prepare('INSERT INTO sparse_terms (chunk_id, term, weight) VALUES (?,?,?)');
-    // --- BM25 maintenance (incremental, per-doc) ---
-    // Drop this doc's old postings, insert the new ones; keep bm25_meta (n, totalLen)
-    // current so a full rebuild is only ever needed when the table is empty.
-    const oldIdsNum = oldIds.map((x) => Number(x));
-    let oldTotalLen = 0;
-    if (oldIdsNum.length) {
-      const ph = oldIdsNum.map(() => '?').join(',');
-      for (const r of d.prepare(`SELECT len FROM bm25_doclen WHERE id IN (${ph})`).all(...oldIdsNum) as any[])
-        oldTotalLen += Number(r.len);
-      d.prepare(`DELETE FROM bm25_postings WHERE id IN (${ph})`).run(...oldIdsNum);
-      d.prepare(`DELETE FROM bm25_doclen WHERE id IN (${ph})`).run(...oldIdsNum);
-    }
-    const insLen = d.prepare('INSERT INTO bm25_doclen (id, len) VALUES (?,?)');
-    let totalLen = 0;
-    const bmBatch: any[] = [];
-    const flushBm = () => {
-      if (!bmBatch.length) return;
-      const ph = Array.from({ length: bmBatch.length / 3 }, () => '(?,?,?)').join(',');
-      d.prepare(`INSERT INTO bm25_postings (term, id, tf) VALUES ${ph}`).run(...bmBatch);
-      bmBatch.length = 0;
-    };
+    const inserted: Array<{ id: number; text: string }> = [];
     for (let i = 0; i < opts.chunks.length; i++) {
       const c = opts.chunks[i];
-      const r = ins.run(
-        opts.slug,
-        Number(c.page ?? 0),
-        String(c.section ?? ''),
-        String(c.text ?? ''),
-      );
-      const cid = r.lastInsertRowid;
+      const text = String(c.text ?? '');
+      const r = ins.run(opts.slug, Number(c.page ?? 0), String(c.section ?? ''), text);
+      const cid = Number(r.lastInsertRowid);
       insVec.run(
         BigInt(cid),
         Buffer.from(opts.dense[i].buffer, opts.dense[i].byteOffset, opts.dense[i].byteLength),
       );
-      for (const [term, w] of opts.sparse[i]) insSp.run(Number(cid), term, w);
-      // tokenize once at ingest so BM25 never needs a full rebuild
-      const terms = tokenize(String(c.text ?? ''));
-      totalLen += terms.length;
-      const tfMap = new Map<string, number>();
-      for (const t of terms) tfMap.set(t, (tfMap.get(t) ?? 0) + 1);
-      for (const [t, n] of tfMap) {
-        bmBatch.push(t, Number(cid), n);
-        if (bmBatch.length >= 900) flushBm(); // 300 rows/batch (node:sqlite caps at 999 SQL vars)
-      }
-      insLen.run(BigInt(cid), terms.length);
+      for (const [term, w] of opts.sparse[i]) insSp.run(cid, term, w);
+      inserted.push({ id: cid, text });
     }
-    flushBm();
-    const metaGet = (k: string) =>
-      Number((d.prepare('SELECT value FROM bm25_meta WHERE key = ?').get(k) as any)?.value ?? 0);
-    d.prepare('INSERT OR REPLACE INTO bm25_meta (key, value) VALUES (?,?)').run(
-      'n',
-      String(metaGet('n') + opts.chunks.length - oldIds.length),
-    );
-    d.prepare('INSERT OR REPLACE INTO bm25_meta (key, value) VALUES (?,?)').run(
-      'totalLen',
-      String(metaGet('totalLen') + totalLen - oldTotalLen),
+    updateBm25ForDoc(
+      d,
+      oldIds.map((x) => Number(x)),
+      inserted,
     );
     d.exec('COMMIT');
     // Fold the WAL back periodically so kb.sqlite-wal doesn't grow unbounded
@@ -277,11 +324,11 @@ interface BM25Cache {
   avgLen: number;
   n: number; // total chunk count
   meta: Map<number, { doc: string; page: number; section: string }>;
-  count: number;
+  sig: string; // `${count}:${maxChunkId}` so same-count re-indexes still invalidate
 }
 let bm25Cache: BM25Cache | null = null;
 let bm25Promise: Promise<BM25Cache> | null = null;
-let bm25Count = -1;
+let bm25Sig = '';
 
 // One-time full build of the BM25 postings table (tokenize + bulk insert). Measured at
 // 186k chunks: ~20 s tokenize + ~40 s to insert 15M rows. Afterwards ingestChunks keeps
@@ -289,54 +336,71 @@ let bm25Count = -1;
 // worker, so it never blocks the TUI. If a chunk count changed since the snapshot was
 // read (concurrent ingest), abort and let the next search rebuild.
 async function buildBM25Table(d: DatabaseSync): Promise<void> {
-  const rows = d
-    .prepare('SELECT chunk_id, text FROM chunks ORDER BY chunk_id')
-    .all() as any[];
+  const rows = d.prepare('SELECT chunk_id, text FROM chunks ORDER BY chunk_id').all() as any[];
   const countNow = Number((d.prepare('SELECT count(*) AS c FROM chunks').get() as any).c);
   if (countNow !== rows.length) return; // ingest raced; retry on next search
   const index = await buildBM25Async(rows.map((r, i) => ({ id: i, text: String(r.text) })));
   const idToChunkId = rows.map((r) => Number(r.chunk_id));
   // Speed up the one-time load: fold the WAL, skip per-commit sync, bigger page cache.
   try {
-    d.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA synchronous = OFF; PRAGMA cache_size = -200000;');
+    d.exec(
+      'PRAGMA wal_checkpoint(TRUNCATE); PRAGMA synchronous = OFF; PRAGMA cache_size = -200000;',
+    );
   } catch {
     /* best effort */
   }
-  d.exec('BEGIN');
   try {
-    // index-free bulk insert, then one index pass (same pattern as importKb)
-    d.exec('DROP INDEX IF EXISTS idx_bm25_postings');
-    d.exec('DELETE FROM bm25_postings; DELETE FROM bm25_doclen; DELETE FROM bm25_meta;');
-    const insL = d.prepare('INSERT INTO bm25_doclen (id, len) VALUES (?,?)');
-    let totalLen = 0;
-    for (let i = 0; i < index.chunks.length; i++) {
-      totalLen += index.docLen[i];
-      insL.run(BigInt(idToChunkId[i]), index.docLen[i]);
-    }
-    const insP = d.prepare('INSERT INTO bm25_postings (term, id, tf) VALUES (?,?,?)');
-    for (const [term, arr] of index.postings)
-      for (const { id, tf } of arr) insP.run(term, idToChunkId[id], tf);
-    d.prepare('INSERT INTO bm25_meta (key, value) VALUES (?,?)').run('n', String(index.chunks.length));
-    d.prepare('INSERT INTO bm25_meta (key, value) VALUES (?,?)').run('totalLen', String(totalLen));
-    d.exec('COMMIT');
-    d.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_bm25_postings ON bm25_postings(term, id)');
-  } catch (e) {
-    d.exec('ROLLBACK');
+    d.exec('BEGIN');
     try {
+      // index-free bulk insert, then one index pass (same pattern as importKb)
+      d.exec('DROP INDEX IF EXISTS idx_bm25_postings');
+      d.exec('DELETE FROM bm25_postings; DELETE FROM bm25_doclen; DELETE FROM bm25_meta;');
+      const insL = d.prepare('INSERT INTO bm25_doclen (id, len) VALUES (?,?)');
+      let totalLen = 0;
+      for (let i = 0; i < index.chunks.length; i++) {
+        totalLen += index.docLen[i];
+        insL.run(BigInt(idToChunkId[i]), index.docLen[i]);
+      }
+      const insP = d.prepare('INSERT INTO bm25_postings (term, id, tf) VALUES (?,?,?)');
+      for (const [term, arr] of index.postings)
+        for (const { id, tf } of arr) insP.run(term, idToChunkId[id], tf);
+      d.prepare('INSERT INTO bm25_meta (key, value) VALUES (?,?)').run(
+        'n',
+        String(index.chunks.length),
+      );
+      d.prepare('INSERT INTO bm25_meta (key, value) VALUES (?,?)').run(
+        'totalLen',
+        String(totalLen),
+      );
+      d.exec('COMMIT');
       d.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_bm25_postings ON bm25_postings(term, id)');
-    } catch {
-      /* keep going */
+    } catch (e) {
+      d.exec('ROLLBACK');
+      try {
+        d.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_bm25_postings ON bm25_postings(term, id)');
+      } catch {
+        /* keep going */
+      }
+      throw e;
     }
-    throw e;
+  } finally {
+    try {
+      d.exec('PRAGMA synchronous = NORMAL;');
+    } catch {
+      /* best effort */
+    }
   }
 }
 
 function getBM25(d: DatabaseSync): Promise<BM25Cache> {
-  const count = Number((d.prepare('SELECT count(*) AS c FROM chunks').get() as any).c);
-  if (bm25Promise && bm25Count === count) return bm25Promise;
-  bm25Count = count;
+  const stat = d
+    .prepare('SELECT count(*) AS c, COALESCE(MAX(chunk_id), 0) AS m FROM chunks')
+    .get() as any;
+  const sig = `${Number(stat.c)}:${Number(stat.m)}`;
+  if (bm25Promise && bm25Sig === sig) return bm25Promise;
+  bm25Sig = sig;
   bm25Promise = (async () => {
-    if (bm25Cache && bm25Cache.count === count) return bm25Cache;
+    if (bm25Cache && bm25Cache.sig === sig) return bm25Cache;
     const rows = d
       .prepare('SELECT chunk_id, doc, page, section FROM chunks ORDER BY chunk_id')
       .all() as any[];
@@ -349,8 +413,10 @@ function getBM25(d: DatabaseSync): Promise<BM25Cache> {
       }),
     );
     if (rows.length) {
-      const built = Number((d.prepare('SELECT count(*) AS c FROM bm25_postings').get() as any).c);
-      if (built === 0) await buildBM25Table(d);
+      const doclenCount = Number(
+        (d.prepare('SELECT count(*) AS c FROM bm25_doclen').get() as any).c,
+      );
+      if (doclenCount !== rows.length) await buildBM25Table(d);
     }
     const docLen = new Map<number, number>();
     for (const r of d.prepare('SELECT id, len FROM bm25_doclen').all() as any[])
@@ -359,7 +425,7 @@ function getBM25(d: DatabaseSync): Promise<BM25Cache> {
       Number((d.prepare('SELECT value FROM bm25_meta WHERE key = ?').get(key) as any)?.value ?? 0);
     const n = metaGet('n');
     const totalLen = metaGet('totalLen');
-    bm25Cache = { docLen, avgLen: n ? totalLen / n : 0, n, meta, count };
+    bm25Cache = { docLen, avgLen: n ? totalLen / n : 0, n, meta, sig };
     return bm25Cache;
   })();
   return bm25Promise;
@@ -368,7 +434,7 @@ function getBM25(d: DatabaseSync): Promise<BM25Cache> {
 function invalidateBM25(): void {
   bm25Cache = null;
   bm25Promise = null;
-  bm25Count = -1;
+  bm25Sig = '';
 }
 
 // BM25 over the bm25_postings table: per-query-term postings reads (indexed PK lookup,
@@ -428,18 +494,26 @@ async function embedQuery(text: string): Promise<QueryEmbed> {
       if (!res.ok) throw new Error(`embed HTTP ${res.status}`);
       const j = await res.json();
       if (!Array.isArray(j?.dense) || !j.dense[0]) {
-        throw new Error(`embed server returned malformed response: missing dense (got ${JSON.stringify(Object.keys(j ?? {}))})`);
+        throw new Error(
+          `embed server returned malformed response: missing dense (got ${JSON.stringify(Object.keys(j ?? {}))})`,
+        );
       }
       const dense = new Float32Array(j.dense[0]);
       if (dense.length !== DIM) {
-        throw new Error(`embed server returned wrong dense dimension: expected ${DIM}, got ${dense.length}`);
+        throw new Error(
+          `embed server returned wrong dense dimension: expected ${DIM}, got ${dense.length}`,
+        );
       }
       const sparse = new Map<string, number>();
       for (const [t, w] of Object.entries(j.sparse?.[0] ?? {})) sparse.set(t, w as number);
       return { dense, sparse };
     } catch (e) {
       if (attempt === 1) await new Promise((r) => setTimeout(r, 250));
-      if (attempt === 2) console.warn('[ra3] embed query failed, falling back to keyword-only:', (e as Error).message);
+      if (attempt === 2)
+        console.warn(
+          '[ra3] embed query failed, falling back to keyword-only:',
+          (e as Error).message,
+        );
     }
   }
   // No local vector fallback on purpose: the stored vectors are FlagEmbedding BGE-M3 fp16.
@@ -619,6 +693,7 @@ function getSearchWorker(): Worker {
     const p = searchPending.get(msg?.id);
     if (!p) return;
     searchPending.delete(msg.id);
+    if (searchPending.size === 0) w.unref();
     if (msg.ok) p.resolve(msg.result);
     else p.reject(new Error(msg.error || 'search worker failed'));
   });
@@ -627,7 +702,12 @@ function getSearchWorker(): Worker {
     searchPending.clear();
     searchWorker = null;
   });
-  w.on('exit', () => {
+  w.on('exit', (code) => {
+    if (searchPending.size) {
+      const err = new Error(`search worker exited unexpectedly (code ${code})`);
+      for (const [, p] of searchPending) p.reject(err);
+      searchPending.clear();
+    }
     searchWorker = null;
   });
   searchWorker = w;
@@ -638,7 +718,9 @@ function callSearchWorker(type: string, payload: any): Promise<any> {
   const id = searchReqId++;
   return new Promise((resolve, reject) => {
     searchPending.set(id, { resolve, reject });
-    getSearchWorker().postMessage({ id, type, ...payload });
+    const w = getSearchWorker();
+    w.ref();
+    w.postMessage({ id, type, ...payload });
   });
 }
 
@@ -684,7 +766,12 @@ export async function runSearchDocuments(
 
   const allowedSet = opts.docs && opts.docs.length ? new Set(opts.docs) : null;
   const bm = await getBM25(d);
-  const hasFilters = !!(opts.docs?.length || opts.pageFrom != null || opts.pageTo != null || opts.section);
+  const hasFilters = !!(
+    opts.docs?.length ||
+    opts.pageFrom != null ||
+    opts.pageTo != null ||
+    opts.section
+  );
   const allowed = (cid: number): boolean => {
     if (!hasFilters) return true;
     const m = bm.meta.get(cid);
@@ -814,11 +901,29 @@ export async function runSearchDocuments(
 
 // ---- status --------------------------------------------------------------
 
+export function getDocument(
+  slug: string,
+): { slug: string; source: string; pages: number; chunks: number } | null {
+  const d = getDb();
+  const r = d
+    .prepare('SELECT slug, source, pages, chunks FROM docs WHERE slug = ?')
+    .get(slug) as any;
+  if (!r) return null;
+  return {
+    slug: String(r.slug),
+    source: String(r.source),
+    pages: Number(r.pages),
+    chunks: Number(r.chunks),
+  };
+}
+
 export function listDocuments(): any[] {
   const d = getDb();
   const map = new Map<string, any>();
   for (const doc of d
-    .prepare('SELECT slug, source, pages, chunks, model, dim, ocr, created_at FROM docs ORDER BY slug')
+    .prepare(
+      'SELECT slug, source, pages, chunks, model, dim, ocr, created_at FROM docs ORDER BY slug',
+    )
     .all() as any[]) {
     map.set(doc.slug, {
       slug: doc.slug,
@@ -874,20 +979,17 @@ export async function exportKb(
   if (path.resolve(out) === path.resolve(DB_PATH))
     throw new Error('export destination must differ from the live KB file');
   await fsp.mkdir(path.dirname(path.resolve(out)), { recursive: true });
-  if (gz) await fsp.writeFile(out, await gzip(await fsp.readFile(DB_PATH)));
+  if (gz) await pipeline(createReadStream(DB_PATH), createGzip(), createWriteStream(out));
   else await fsp.copyFile(DB_PATH, out);
   const st = await fsp.stat(out);
   return { dest: out, docs, chunks, bytes: st.size };
 }
 
 // Copy one doc (chunks + dense + sparse) from a snapshot DB into the live DB, remapping
-// chunk ids so they never collide with the live KB's own ids. Async: yields to the event
-// loop between sparse batches so a full-KB import (millions of terms) doesn't freeze pi.
-async function copyDocFromDb(
-  srcDb: DatabaseSync,
-  dstDb: DatabaseSync,
-  slug: string,
-): Promise<void> {
+// chunk ids so they never collide with the live KB's own ids. Synchronous per doc so no
+// event-loop yield occurs while a SQLite transaction is open on the shared connection;
+// importKb yields between docs outside any transaction.
+function copyDocFromDb(srcDb: DatabaseSync, dstDb: DatabaseSync, slug: string): void {
   const doc = srcDb
     .prepare(
       'SELECT slug, source, pages, chunks, hash, model, dim, lang, created_at, ocr FROM docs WHERE slug = ?',
@@ -905,9 +1007,10 @@ async function copyDocFromDb(
   dstDb.exec('BEGIN');
   try {
     if (oldIds.length) {
-      const ph = oldIds.map(() => '?').join(',');
-      dstDb.prepare(`DELETE FROM vec_chunks WHERE chunk_id IN (${ph})`).run(...oldIds);
-      dstDb.prepare(`DELETE FROM sparse_terms WHERE chunk_id IN (${ph})`).run(...oldIds);
+      forEachIdBatch(oldIds, (batch, ph) => {
+        dstDb.prepare(`DELETE FROM vec_chunks WHERE chunk_id IN (${ph})`).run(...batch);
+        dstDb.prepare(`DELETE FROM sparse_terms WHERE chunk_id IN (${ph})`).run(...batch);
+      });
     }
     dstDb.prepare('DELETE FROM chunks WHERE doc = ?').run(slug);
     dstDb.prepare('DELETE FROM docs WHERE slug = ?').run(slug);
@@ -931,43 +1034,57 @@ async function copyDocFromDb(
 
     // chunks → fresh live ids
     const idMap = new Map<number, number>();
+    const inserted: Array<{ id: number; text: string }> = [];
     const ins = dstDb.prepare('INSERT INTO chunks (doc, page, section, text) VALUES (?,?,?,?)');
     for (const c of srcChunks) {
-      const r = ins.run(slug, Number(c.page ?? 0), String(c.section ?? ''), String(c.text ?? ''));
-      idMap.set(Number(c.chunk_id), Number(r.lastInsertRowid));
+      const text = String(c.text ?? '');
+      const r = ins.run(slug, Number(c.page ?? 0), String(c.section ?? ''), text);
+      const nid = Number(r.lastInsertRowid);
+      idMap.set(Number(c.chunk_id), nid);
+      inserted.push({ id: nid, text });
     }
 
     // dense (batch-read from snapshot, written under remapped ids)
     const srcIds = srcChunks.map((c) => Number(c.chunk_id));
-    const ph = srcIds.map(() => '?').join(',');
     const insVec = dstDb.prepare('INSERT INTO vec_chunks (chunk_id, embedding) VALUES (?,?)');
-    for (const v of srcDb
-      .prepare(`SELECT chunk_id, embedding FROM vec_chunks WHERE chunk_id IN (${ph})`)
-      .all(...srcIds) as any[]) {
-      const nid = idMap.get(Number(v.chunk_id));
-      if (nid != null && v.embedding) insVec.run(BigInt(nid), Buffer.from(v.embedding));
-    }
+    forEachIdBatch(srcIds, (batch, ph) => {
+      for (const v of srcDb
+        .prepare(`SELECT chunk_id, embedding FROM vec_chunks WHERE chunk_id IN (${ph})`)
+        .all(...batch) as any[]) {
+        const nid = idMap.get(Number(v.chunk_id));
+        if (nid != null && v.embedding) insVec.run(BigInt(nid), Buffer.from(v.embedding));
+      }
+    });
 
     // learned-sparse (batched multi-row INSERT: 3.6M single-row execs is the import bottleneck)
-    const spRows = srcDb
-      .prepare(`SELECT chunk_id, term, weight FROM sparse_terms WHERE chunk_id IN (${ph})`)
-      .all(...srcIds) as any[];
-    const B = 500;
-    for (let i = 0; i < spRows.length; i += B) {
-      const vals: any[] = [];
-      const phs: string[] = [];
-      for (const row of spRows.slice(i, i + B)) {
-        const nid = idMap.get(Number(row.chunk_id));
-        if (nid == null) continue;
-        phs.push('(?,?,?)');
-        vals.push(nid, String(row.term), Number(row.weight));
+    const B = 300;
+    forEachIdBatch(srcIds, (batch, ph) => {
+      const spRows = srcDb
+        .prepare(`SELECT chunk_id, term, weight FROM sparse_terms WHERE chunk_id IN (${ph})`)
+        .all(...batch) as any[];
+      for (let i = 0; i < spRows.length; i += B) {
+        const vals: any[] = [];
+        const phs: string[] = [];
+        for (const row of spRows.slice(i, i + B)) {
+          const nid = idMap.get(Number(row.chunk_id));
+          if (nid == null) continue;
+          phs.push('(?,?,?)');
+          vals.push(nid, String(row.term), Number(row.weight));
+        }
+        if (phs.length)
+          dstDb
+            .prepare(`INSERT INTO sparse_terms (chunk_id, term, weight) VALUES ${phs.join(',')}`)
+            .run(...vals);
       }
-      if (phs.length)
-        dstDb
-          .prepare(`INSERT INTO sparse_terms (chunk_id, term, weight) VALUES ${phs.join(',')}`)
-          .run(...vals);
-      if ((i / B) % 25 === 0) await new Promise((r) => setImmediate(r));
-    }
+    });
+
+    // Keep BM25 tables current incrementally per imported doc so pulling remote bundles
+    // never invalidates the whole corpus or requires a full rebuild.
+    updateBm25ForDoc(
+      dstDb,
+      oldIds.map((x) => Number(x)),
+      inserted,
+    );
 
     dstDb.exec('COMMIT');
   } catch (e) {
@@ -983,12 +1100,14 @@ export async function importKb(
   opts: { replace?: boolean } = {},
 ): Promise<{ docs: number; chunks: number; skipped: number }> {
   if (!existsSync(src)) throw new Error(`import source not found: ${src}`);
+  let tmpDir: string | null = null;
   let tmp: string | null = null;
   let srcDb: DatabaseSync | null = null;
   try {
     if (src.toLowerCase().endsWith('.gz')) {
-      tmp = `${src}.unpacked.sqlite`;
-      await fsp.writeFile(tmp, await gunzip(await fsp.readFile(src)));
+      tmpDir = mkdtempSync(path.join(os.tmpdir(), 'ra3-import-'));
+      tmp = path.join(tmpDir, 'snapshot.sqlite');
+      await pipeline(createReadStream(src), createGunzip(), createWriteStream(tmp));
     }
     const srcPath = tmp ?? src;
     if (path.resolve(srcPath) === path.resolve(DB_PATH))
@@ -1026,21 +1145,23 @@ export async function importKb(
     let chunks = 0;
     try {
       for (const t of todo) {
-        await copyDocFromDb(srcDb, d, t.slug);
+        copyDocFromDb(srcDb, d, t.slug);
         docs++;
         chunks += t.chunks;
         await new Promise((r) => setImmediate(r));
       }
     } finally {
       d.exec('CREATE INDEX IF NOT EXISTS idx_sparse_term ON sparse_terms(term);');
-      // Import remaps chunk ids, so the persisted BM25 postings are stale; drop them and
-      // let the search worker rebuild the table once (one-time ~60 s, not per session).
-      d.exec('DELETE FROM bm25_postings; DELETE FROM bm25_doclen; DELETE FROM bm25_meta;');
+      try {
+        d.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch (e) {
+        console.warn('[ra3] WAL checkpoint failed (kb.sqlite-wal may grow):', (e as Error).message);
+      }
       invalidateBM25();
     }
     return { docs, chunks, skipped };
   } finally {
     if (srcDb) srcDb.close();
-    if (tmp) rmSync(tmp, { force: true });
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   }
 }

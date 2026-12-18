@@ -50,32 +50,8 @@ export interface BM25Index {
   b: number;
 }
 
-export function buildBM25(chunks: LexicalChunk[], k1 = 1.2, b = 0.75): BM25Index {
-  const postings = new Map<string, Array<{ id: number; tf: number }>>();
-  const docLen = new Int32Array(chunks.length);
-  let totalLen = 0;
-  for (const c of chunks) {
-    const terms = tokenize(c.text);
-    docLen[c.id] = terms.length;
-    totalLen += terms.length;
-    const tf = new Map<string, number>();
-    for (const t of terms) tf.set(t, (tf.get(t) || 0) + 1);
-    for (const [t, n] of tf) {
-      let arr = postings.get(t);
-      if (!arr) {
-        arr = [];
-        postings.set(t, arr);
-      }
-      arr.push({ id: c.id, tf: n });
-    }
-  }
-  return { chunks, postings, docLen, avgLen: totalLen / Math.max(1, chunks.length), k1, b };
-}
-
-// Async variant of buildBM25: identical output, but yields to the event loop every
-// `yieldEvery` chunks. Building the index over a large corpus (tens of thousands of
-// chunks) is otherwise a single synchronous pass that freezes the TUI; the yields keep
-// the terminal responsive while the index is constructed on first use / after ingest.
+// Build the BM25 inverted index asynchronously, yielding to the event loop every
+// `yieldEvery` chunks so constructing the index over a large corpus does not freeze the TUI.
 export async function buildBM25Async(
   chunks: LexicalChunk[],
   k1 = 1.2,
@@ -105,31 +81,4 @@ export async function buildBM25Async(
     }
   }
   return { chunks, postings, docLen, avgLen: totalLen / Math.max(1, chunks.length), k1, b };
-}
-
-export function bm25Search(
-  index: BM25Index,
-  query: string,
-  kk: number,
-  allowed: (id: number) => boolean,
-): Array<{ id: number; score: number }> {
-  const N = index.chunks.length;
-  const scores = new Map<number, number>();
-  for (const t of new Set(tokenize(query))) {
-    const postings = index.postings.get(t);
-    if (!postings) continue;
-    const df = postings.length;
-    const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5));
-    for (const { id, tf } of postings) {
-      if (!allowed(id)) continue;
-      const len = index.docLen[id] || 1;
-      const denom = tf + index.k1 * (1 - index.b + (index.b * len) / index.avgLen);
-      const s = idf * ((tf * (index.k1 + 1)) / denom);
-      scores.set(id, (scores.get(id) || 0) + s);
-    }
-  }
-  return [...scores.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, kk)
-    .map(([id, score]) => ({ id, score }));
 }

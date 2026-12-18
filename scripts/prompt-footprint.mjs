@@ -37,12 +37,6 @@ function toolBlocks(source) {
 }
 
 const q = `["']`;
-const field = (block, name) => {
-  const m = block.match(
-    new RegExp(`${name}:\\s*${q}([\\s\\S]*?)${q}\\s*[,}\\\\]`, 'g'),
-  );
-  return m ? m.map((x) => x.match(new RegExp(`${q}([\\s\\S]*?)${q}\\s*$`))[1]).join('') : '';
-};
 
 let toolChars = 0;
 const blocks = toolBlocks(src);
@@ -60,11 +54,19 @@ for (const b of blocks) {
       paramChars += pm[1].length;
     for (const nm of params[1].matchAll(/name:\s*["']([^"']*)["']/g)) paramChars += nm[1].length;
   }
-  toolChars += (desc ? desc[1].length : 0) + (snip ? snip[1].length : 0) + (guide ? guide[1].length : 0) + paramChars;
+  toolChars +=
+    (desc ? desc[1].length : 0) +
+    (snip ? snip[1].length : 0) +
+    (guide ? guide[1].length : 0) +
+    paramChars;
 }
 
 const totalChars = skillsChars + toolChars;
 const tokens = (n) => Math.round(n / 4);
-console.log(`skills + policy (AGENTS.md + 2 SKILL.md): ${skillsChars} chars ≈ ${tokens(skillsChars)} tokens`);
-console.log(`tool definitions (${blocks.length} tools, prompt fields): ${toolChars} chars ≈ ${tokens(toolChars)} tokens`);
+console.log(
+  `skills + policy (AGENTS.md + 2 SKILL.md): ${skillsChars} chars ≈ ${tokens(skillsChars)} tokens`,
+);
+console.log(
+  `tool definitions (${blocks.length} tools, prompt fields): ${toolChars} chars ≈ ${tokens(toolChars)} tokens`,
+);
 console.log(`RA³ total system-prompt delta: ${totalChars} chars ≈ ${tokens(totalChars)} tokens`);
