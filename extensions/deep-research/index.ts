@@ -4,8 +4,6 @@
 // (local knowledge base)
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { DynamicBorder } from '@earendil-works/pi-coding-agent';
-import { Text, type Component } from '@earendil-works/pi-tui';
-import type { Theme } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { promises as fs } from 'node:fs';
 import { existsSync } from 'node:fs';
@@ -51,19 +49,7 @@ import {
   migrateLegacyQueueFile,
   type QueueJob,
 } from './lib/queue.ts';
-
-// Render a tool call's input arguments in the TUI. Without a renderCall, pi
-// only shows the tool name, so the agent's inputs are invisible to the user.
-function renderToolCall(args: unknown, theme: Theme): Component {
-  let text: string;
-  try {
-    text = JSON.stringify(args);
-  } catch {
-    text = String(args);
-  }
-  if (text.length > 300) text = `${text.slice(0, 300)}…`;
-  return new Text(theme.fg('muted', text), 0, 0);
-}
+import { toolRenderers } from './lib/render.ts';
 
 // Error result for tool catch blocks. `details: any` keeps the union assignable to
 // AgentToolResult<D> for whatever D the tool declares; success paths stay strictly typed.
@@ -468,7 +454,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'academic_graph_search',
     label: 'Academic Search',
-    renderCall: renderToolCall,
+    ...toolRenderers.academic_graph_search,
     description:
       'Search academic literature via the Semantic Scholar API. Returns papers with title, abstract, year, authors, citation count, DOI/arXiv ids, and open-access PDF links. Falls back to Crossref when Semantic Scholar is rate-limited.',
     promptSnippet: 'Search academic papers (Semantic Scholar)',
@@ -525,7 +511,7 @@ export default function (pi: ExtensionAPI) {
 
         return {
           content: [{ type: 'text', text: JSON.stringify({ source, total, papers }, null, 2) }],
-          details: { papers },
+          details: { source, total, papers },
         };
       } catch (e) {
         return toolError(`academic_graph_search failed: ${(e as Error).message}`);
@@ -536,7 +522,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'academic_citations',
     label: 'Citation Graph',
-    renderCall: renderToolCall,
+    ...toolRenderers.academic_citations,
     description:
       "Traverse the citation graph for one paper. Gets papers that cite it (direction='citations') or that it references (direction='references'). paperId can be a Semantic Scholar id, 'DOI:10.x/y', 'arXiv:1234.5678', or 'CorpusId:n'. Backward references fall back to Crossref when Semantic Scholar is unavailable (no key needed).",
     promptSnippet: 'Get citing/referenced papers',
@@ -588,7 +574,7 @@ export default function (pi: ExtensionAPI) {
         }
         return {
           content: [{ type: 'text', text: JSON.stringify({ source, direction, papers }, null, 2) }],
-          details: { papers },
+          details: { source, direction, papers },
         };
       } catch (e) {
         return toolError(`academic_citations failed: ${(e as Error).message}`);
@@ -599,7 +585,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'unpaywall_resolver',
     label: 'Unpaywall Resolver',
-    renderCall: renderToolCall,
+    ...toolRenderers.unpaywall_resolver,
     description: 'Resolve a DOI to an open-access full-text PDF link using the Unpaywall API.',
     promptSnippet: 'Resolve DOI to open-access PDF',
     parameters: Type.Object({
@@ -634,7 +620,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'pdf_extract',
     label: 'PDF Extract',
-    renderCall: renderToolCall,
+    ...toolRenderers.pdf_extract,
     description:
       "Download a paper PDF (by URL or DOI) and extract text, and optionally render pages to PNG for visual reading. mode='text' returns a text file + preview (skimming). mode='render' also renders pages to PNG at the given dpi so you can read two-column layout, figures, tables, and equations by calling 'read' on the .png files. Files are written under .deep-research/papers/<slug>/.",
     promptSnippet: 'Download and extract a paper PDF (text and/or page images)',
@@ -743,7 +729,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'document_index',
     label: 'Index Document',
-    renderCall: renderToolCall,
+    ...toolRenderers.document_index,
     description:
       'Index a PDF (path, URL, DOI, or arXiv id) into the knowledge base. Runs in the background: queues the job and returns immediately; searchable when it finishes. Every PDF routes to the OCR server (OCR_MODE=always by default) for exact math; set OCR_MODE=auto/off via env to change.',
     promptSnippet: 'Index a PDF into the knowledge base (background)',
@@ -805,7 +791,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'document_search',
     label: 'Search Knowledge Base',
-    renderCall: renderToolCall,
+    ...toolRenderers.document_search,
     description:
       'Hybrid (dense + keyword) search over the local knowledge base. Returns top-k chunks with doc, page, section, snippet.',
     promptSnippet: 'Search the knowledge base (hybrid dense+keyword)',
@@ -868,7 +854,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'document_status',
     label: 'Knowledge Base Status',
-    renderCall: renderToolCall,
+    ...toolRenderers.document_status,
     description:
       'List indexed documents plus any background indexing jobs (queued / processing / recently finished).',
     promptSnippet: 'List indexed documents + indexing queue',
@@ -892,19 +878,22 @@ export default function (pi: ExtensionAPI) {
           chunks: j.chunks,
           error: j.error,
         }));
+        const pendingRemote = (await readPendingJobs().catch(() => [])).filter(
+          (j) => !j.pulled,
+        ).length;
         const payload = { docs, queue, recent };
         const head = [
           `${docs.length} indexed document(s)`,
           queue.length
             ? `${queue.length} job(s) in the background queue`
             : 'No indexing jobs in queue',
-          `${(await readPendingJobs().catch(() => [])).filter((j) => !j.pulled).length} remote job(s) on the OCR server awaiting pull (document_pull)`,
+          `${pendingRemote} remote job(s) on the OCR server awaiting pull (document_pull)`,
         ]
           .filter((l) => !l.startsWith('0 remote'))
           .join('\n');
         return {
           content: [{ type: 'text', text: `${head}\n${JSON.stringify(payload, null, 2)}` }],
-          details: payload,
+          details: { ...payload, pendingRemote },
         };
       } catch (e) {
         return toolError(`document_status failed: ${(e as Error).message}`);
@@ -915,7 +904,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'document_page',
     label: 'Read KB Page',
-    renderCall: renderToolCall,
+    ...toolRenderers.document_page,
     description:
       'Return the full text of one page of an indexed document, by slug + page number. document_search returns short snippets only; use this when you need the exact equation, derivation, or full paragraph on a page.',
     promptSnippet: 'Read a full page of an indexed document',
@@ -936,6 +925,7 @@ export default function (pi: ExtensionAPI) {
           doc: params.doc,
           page: Number(params.page),
           section: page.section,
+          chunks: page.chunks,
           text: page.text,
         };
         return { content: [{ type: 'text', text: page.text }], details: result };
@@ -948,7 +938,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'document_export_kb',
     label: 'Export Knowledge Base',
-    renderCall: renderToolCall,
+    ...toolRenderers.document_export_kb,
     description:
       'Export the knowledge base to a portable single-file SQLite snapshot (optionally gzipped). Lossless: docs, chunks, and vectors are copied verbatim, so it re-imports without re-embedding.',
     promptSnippet: 'Export the knowledge base to a portable .sqlite file',
@@ -980,7 +970,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'document_import_kb',
     label: 'Import Knowledge Base',
-    renderCall: renderToolCall,
+    ...toolRenderers.document_import_kb,
     description:
       'Import documents from a KB snapshot (from document_export_kb) into the live knowledge base. Merges by default; replace=true overwrites. Vectors are copied verbatim: no re-embedding.',
     promptSnippet: 'Import a KB snapshot (.sqlite or .sqlite.gz)',
@@ -1007,7 +997,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'document_submit',
     label: 'Submit Remote Batch',
-    renderCall: renderToolCall,
+    ...toolRenderers.document_submit,
     description:
       'Fire-and-forget: upload one or more PDFs to your OCR server as a single async job and return immediately. The server keeps OCRing in the background even if this PC is turned off (results persist on the server). Run document_pull later (from anywhere with the KB) to fetch the finished markdown, chunk, embed and ingest it into the knowledge base.',
     promptSnippet: 'Submit PDFs to the OCR server for background OCR (works while PC is off)',
@@ -1046,7 +1036,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: 'document_pull',
     label: 'Pull Remote Batch Results',
-    renderCall: renderToolCall,
+    ...toolRenderers.document_pull,
     description:
       'Fetch finished OCR jobs (submitted with document_submit) and ingest them into the knowledge base: per-page markdown -> chunk -> embed (BGE-M3) -> ingest. Skips slugs already indexed unless replace:true.',
     promptSnippet: 'Pull finished remote OCR jobs into the KB',
